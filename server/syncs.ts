@@ -25,6 +25,8 @@ const TOKEN_LIFE = 120_000
 const WAITING_LIFE = 5 * 60_000
 const IDLE_LIFE = 5 * 60_000
 const STALL_LIFE = 20_000
+/** How many files a phone may send at once. Hides the time spent on checking each file. */
+const LANES = 3
 const TEMP = '.localsync_tmp'
 const IMAGE = /^data:image\/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$/
 
@@ -38,6 +40,14 @@ export class HttpError extends Error {
     this.code = code
     this.extra = extra
   }
+}
+
+/** One file that is arriving or being checked. */
+interface Lane {
+  busy: boolean
+  bytes: number
+  /** Set while a part is arriving. Verification cannot be interrupted. */
+  upload: { abort: (reason: Error) => void; ended: Promise<void> } | null
 }
 
 interface Sync {
@@ -60,11 +70,8 @@ interface Sync {
   freeBytes: number
   bytesNeeded: number
   bytesVerified: number
-  partial: number
+  lanes: Map<string, Lane>
   current: string | null
-  busy: boolean
-  /** Set while a part is arriving. Verification cannot be interrupted. */
-  upload: { abort: (reason: Error) => void; ended: Promise<void> } | null
   meter: { at: number; bytes: number }[]
 }
 
@@ -112,7 +119,7 @@ export class SyncManager {
   private sweep() {
     const now = Date.now()
     for (const s of this.syncs.values()) {
-      if (s.busy) continue
+      if ([...s.lanes.values()].some((l) => l.busy)) continue
       const expired =
         (s.status === 'waiting' && now - s.createdAt > WAITING_LIFE) ||
         (s.status === 'accepted' && now > s.tokenExpires) ||
@@ -132,7 +139,7 @@ export class SyncManager {
     s.token = null
     s.current = null
     s.touchedAt = Date.now()
-    s.upload?.abort(new HttpError(409, 'not_active', 'This sync has stopped.', { status }))
+    for (const lane of s.lanes.values()) lane.upload?.abort(new HttpError(409, 'not_active', 'This sync has stopped.', { status }))
     this.store.endSession(s.id, status, {
       files: s.done.size,
       bytes: s.bytesVerified,
@@ -190,10 +197,8 @@ export class SyncManager {
       freeBytes,
       bytesNeeded: needed.reduce((n, i) => n + i.size, 0),
       bytesVerified: 0,
-      partial: 0,
+      lanes: new Map(),
       current: null,
-      busy: false,
-      upload: null,
       meter: [],
     }
     this.syncs.set(sync.id, sync)
@@ -284,7 +289,7 @@ export class SyncManager {
       if (row) already.push(await this.receipt(device.id, item.id, row.content_hash, row.file_size, row.synced_at))
     }
     this.changed()
-    return { missing: [...s.needed], resume, already }
+    return { missing: [...s.needed], resume, already, lanes: LANES }
   }
 
   private active(device: DeviceRow, sessionId: string, itemId: string) {
@@ -297,18 +302,19 @@ export class SyncManager {
   }
 
   /** A phone that comes back replaces its own upload, which may be stuck on a dead connection. */
-  private async takeOver(s: Sync) {
-    if (s.upload) {
-      const { abort, ended } = s.upload
+  private async takeOver(s: Sync, itemId: string) {
+    const lane = s.lanes.get(itemId)
+    if (lane?.upload) {
+      const { abort, ended } = lane.upload
       abort(new HttpError(400, 'short_chunk', 'A newer connection replaced this one.'))
       await ended
     }
-    if (s.busy) throw new HttpError(409, 'busy', 'The PC is still checking the last part.')
+    if (lane?.busy) throw new HttpError(409, 'busy', 'The PC is still checking the last part.')
   }
 
   async blobState(device: DeviceRow, sessionId: string, itemId: string) {
     const { s, item } = this.active(device, sessionId, itemId)
-    await this.takeOver(s)
+    await this.takeOver(s, itemId)
     const row = this.store.findVerified(device.id, itemId)
     if (row) {
       return { offset: item.size, receipt: await this.receipt(device.id, itemId, row.content_hash, row.file_size, row.synced_at) }
@@ -329,11 +335,18 @@ export class SyncManager {
 
   async receive(device: DeviceRow, sessionId: string, itemId: string, req: IncomingMessage) {
     const { s, item } = this.active(device, sessionId, itemId)
-    await this.takeOver(s)
+    await this.takeOver(s, itemId)
+    if (!s.lanes.has(itemId) && s.lanes.size >= LANES) {
+      // Files that were given up halfway do not hold a place.
+      for (const [id, l] of s.lanes) if (!l.busy) s.lanes.delete(id)
+      if (s.lanes.size >= LANES) throw new HttpError(409, 'busy', 'The PC is still receiving other files.')
+    }
+    const lane: Lane = s.lanes.get(itemId) ?? { busy: false, bytes: 0, upload: null }
+    s.lanes.set(itemId, lane)
     const start = Number(req.headers['x-chunk-offset'])
     const length = Number(req.headers['content-length'])
     const expected = String(req.headers['x-content-sha256'] ?? '')
-    s.busy = true
+    lane.busy = true
     try {
       const path = this.part(s, itemId)
       const have = await this.offset(s, item)
@@ -345,7 +358,7 @@ export class SyncManager {
       const ended = Promise.withResolvers<void>()
       const stop = Promise.withResolvers<never>()
       stop.promise.catch(() => {})
-      s.upload = { abort: stop.reject, ended: ended.promise }
+      lane.upload = { abort: stop.reject, ended: ended.promise }
       const dropped = () => stop.reject(new HttpError(400, 'short_chunk', 'The connection dropped mid-part.'))
       const stall = setTimeout(dropped, STALL_LIFE)
       req.socket.once('close', dropped)
@@ -361,7 +374,7 @@ export class SyncManager {
           if (at + data.length > start + length) throw new HttpError(400, 'bad_chunk', 'This part has the wrong size.')
           await handle.write(data, 0, data.length, at)
           at += data.length
-          s.partial = at
+          lane.bytes = at
           this.measure(s, data.length)
           this.changed()
           await this.throttle(data.length)
@@ -370,22 +383,22 @@ export class SyncManager {
         if (at === item.size) await handle.sync()
       } catch (error) {
         await handle.truncate(start).catch(() => {})
-        s.partial = start
+        lane.bytes = start
         throw error
       } finally {
         clearTimeout(stall)
         req.socket.removeListener('close', dropped)
         await handle.close()
-        s.upload = null
+        lane.upload = null
         // Verification follows directly for the last part, so stay busy until then.
-        if (at < item.size) s.busy = false
+        if (at < item.size) lane.busy = false
         ended.resolve()
       }
       s.touchedAt = Date.now()
       if (at < item.size) return { offset: at }
       return await this.verify(s, item, path, expected)
     } finally {
-      s.busy = false
+      lane.busy = false
     }
   }
 
@@ -399,7 +412,7 @@ export class SyncManager {
         await handle.close()
         await rm(path, { force: true })
         s.failed.add(item.id)
-        s.partial = 0
+        s.lanes.delete(item.id)
         this.store.record({
           device: s.device, category: item.category, fingerprint: item.id, contentHash, storedHash: contentHash,
           originalPath: item.path, root: s.root, relativePath: null, size: item.size,
@@ -427,8 +440,8 @@ export class SyncManager {
     s.done.add(item.id)
     s.failed.delete(item.id)
     s.bytesVerified += item.size
-    s.partial = 0
-    s.current = null
+    s.lanes.delete(item.id)
+    if (s.current === item.id) s.current = null
     this.changed()
     return { offset: item.size, receipt: await this.receipt(s.device.id, item.id, contentHash, item.size, syncedAt) }
   }
@@ -502,7 +515,7 @@ export class SyncManager {
           canAccept: this.hasRoom(s),
           previews: s.status === 'waiting' ? s.previews : [],
           mosaic: buildMosaic(items.filter((i) => s.needed.has(i.id)), (id) => s.done.has(id), s.current),
-          bytesDone: s.bytesVerified + s.partial,
+          bytesDone: s.bytesVerified + [...s.lanes.values()].reduce((n, l) => n + l.bytes, 0),
           filesDone: s.done.size,
           filesNeeded: s.needed.size,
           speed: this.speed(s),

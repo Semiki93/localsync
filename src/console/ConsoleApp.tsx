@@ -5,7 +5,8 @@ import {
 import QRCode from 'qrcode'
 import { useEffect, useRef, useState } from 'react'
 import {
-  CATEGORIES, SPACE_BUFFER, type Category, type ConsoleState, type FolderTemplate, type LedgerRow, type ManifestItem, type Settings, type SyncView,
+  CATEGORIES, SPACE_BUFFER, type Category, type ConsoleState, type FolderTemplate, type LedgerRow, type ManifestItem, type RestoreView, type Settings,
+  type SyncView,
 } from '../../shared/protocol.ts'
 import {
   CATEGORY, Dialog, Joint, Logo, Mosaic, Notice, Status, Switch, describeTotals, formatAgo, formatBytes, formatCount, formatLeft,
@@ -47,6 +48,7 @@ function useAlerts(state: ConsoleState | null) {
       ...state.syncs
         .filter((s) => s.status === 'waiting')
         .map((s) => ({ id: s.id, title: `${s.deviceName} wants to back up`, body: `${describeTotals(s.totals)}, ${formatBytes(s.bytesNeeded)}` })),
+      ...state.restores.map((r) => ({ id: r.id, title: `${r.deviceName} wants to restore contacts`, body: 'Choose a backup to send' })),
     ]
     document.title = open.length ? `(${open.length}) LocalSync` : 'LocalSync'
     if (open.length) (navigator as any).setAppBadge?.(open.length).catch(() => {})
@@ -110,8 +112,11 @@ export default function ConsoleApp() {
             {state.pairing.map((p) => (
               <PairRequest key={p.id} request={p} />
             ))}
+            {state.restores.map((r) => (
+              <RestoreRequest key={r.id} request={r} />
+            ))}
             {live.map((s) => (s.status === 'waiting' ? <SyncRequest key={s.id} sync={s} /> : <SyncProgress key={s.id} sync={s} />))}
-            {tab === 'overview' && <Overview state={state} busy={live.length + state.pairing.length > 0} />}
+            {tab === 'overview' && <Overview state={state} busy={live.length + state.pairing.length + state.restores.length > 0} />}
             {tab === 'activity' && <Activity state={state} />}
             {tab === 'devices' && <DevicesView state={state} />}
             {tab === 'settings' && <SettingsView state={state} />}
@@ -160,6 +165,39 @@ function PairRequest({ request }: { request: ConsoleState['pairing'][number] }) 
           </button>
           <button className="button large" disabled={busy} onClick={() => act(() => admin(`/pairing/${request.id}/reject`))}>
             Reject
+          </button>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+function RestoreRequest({ request }: { request: RestoreView }) {
+  const { busy, error, act } = useAction()
+  const [backup, setBackup] = useState(request.backups[0].id)
+  return (
+    <section className="request" aria-label="Contact restore request">
+      <Joint state="asking" />
+      <div className="request-body">
+        <h1>{request.deviceName} wants to restore contacts</h1>
+        <p>Choose the backup to send. Contacts that are already on the phone are kept and not added twice.</p>
+        <label className="field">
+          Contact backup
+          <select value={backup} onChange={(e) => setBackup(e.target.value)}>
+            {request.backups.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.deviceName}, {formatTime(b.savedAt)}, {plural(b.count, 'contact')}
+              </option>
+            ))}
+          </select>
+        </label>
+        {error && <Notice tone="bad">{error}</Notice>}
+        <div className="row">
+          <button className="button primary large" disabled={busy} onClick={() => act(() => admin(`/restores/${request.id}/approve`, 'POST', { backup }))}>
+            <Check aria-hidden="true" /> Send contacts
+          </button>
+          <button className="button large" disabled={busy} onClick={() => act(() => admin(`/restores/${request.id}/decline`))}>
+            Decline
           </button>
         </div>
       </div>
@@ -309,7 +347,7 @@ function SyncProgress({ sync }: { sync: SyncView }) {
 function ConnectCode({ state }: { state: ConsoleState }) {
   const [address, setAddress] = useState(state.addresses[0])
   const chosen = state.addresses.includes(address) ? address : state.addresses[0]
-  const url = `http://${chosen}:${state.port}/`
+  const url = `http://${chosen}:${state.port}/get`
   const [image, setImage] = useState('')
   useEffect(() => {
     QRCode.toDataURL(url, { margin: 1, width: 416, color: { dark: '#0b2b26', light: '#ffffff' } }).then(setImage)
@@ -343,6 +381,32 @@ function ConnectCode({ state }: { state: ConsoleState }) {
   )
 }
 
+/** Shown wherever a phone is about to connect, because a blocked port looks like a page that never loads. */
+function FirewallFix({ state }: { state: ConsoleState }) {
+  const { busy, error, act } = useAction()
+  const f = state.firewall
+  if (!f || f.open) return null
+  return (
+    <Notice tone="warn">
+      <TriangleAlert aria-hidden="true" />
+      <span>
+        <b>Windows Firewall is blocking phones.</b>{' '}
+        {f.blocked
+          ? 'A rule in Windows blocks the program that runs LocalSync (Node.js). Open "Allow an app through Windows Firewall" and allow Node.js for this network.'
+          : f.isPublic
+            ? `Windows treats "${f.network}" as a public network. You can open port ${state.port} to devices on the same network. They still cannot copy anything until you approve them here.`
+            : `Open port ${state.port} to devices on "${f.network}" so your phone can connect.`}
+        {error && <span className="notice-error" role="alert">{error}</span>}
+      </span>
+      {!f.blocked && (
+        <button className="button" disabled={busy} onClick={() => act(() => admin('/firewall'))}>
+          <ShieldCheck aria-hidden="true" /> {busy ? 'Waiting for Windows' : 'Allow phones'}
+        </button>
+      )}
+    </Notice>
+  )
+}
+
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false)
   return (
@@ -369,6 +433,7 @@ function Overview({ state, busy }: { state: ConsoleState; busy: boolean }) {
   const used = state.disk.total - state.disk.free
   return (
     <>
+      <FirewallFix state={state} />
       {!busy && (
         <section className="ready">
           <div className="ready-head">
@@ -636,6 +701,12 @@ function DevicesView({ state }: { state: ConsoleState }) {
                 {d.lastSyncAt ? `Last file ${formatAgo(d.lastSyncAt)}` : 'No syncs yet'} · {plural(d.files, 'file')}, {formatBytes(d.bytes)} ·{' '}
                 {d.online ? 'Connected now' : `Paired ${formatAgo(d.pairedAt)}`}
               </small>
+              <Switch
+                label="Accept syncs automatically"
+                hint="Backups from this phone start without asking here. Restoring contacts always asks."
+                checked={d.autoAccept}
+                onChange={(autoAccept) => act(() => admin(`/devices/${d.id}`, 'PUT', { autoAccept }))}
+              />
             </div>
             {confirming === d.id ? (
               <div className="row">
@@ -657,6 +728,7 @@ function DevicesView({ state }: { state: ConsoleState }) {
       <p className="muted">Revoking stops a running sync and blocks the phone at once. Its backups stay on this PC.</p>
       <section className="ready">
         <h2>Connect a phone</h2>
+        <FirewallFix state={state} />
         <ConnectCode state={state} />
       </section>
     </>
@@ -753,15 +825,13 @@ function SettingsView({ state }: { state: ConsoleState }) {
       <section className="group">
         <h2>Network</h2>
         {windows ? (
-          <div className="setting">
-            <div>
-              <b>Windows Firewall</b>
-              <small>If phones cannot connect, allow port {state.port} on private networks. Windows asks for permission.</small>
-            </div>
-            <button className="button" onClick={() => act(() => admin('/firewall'))}>
-              <ShieldCheck aria-hidden="true" /> Add firewall rule
-            </button>
-          </div>
+          state.firewall && !state.firewall.open ? (
+            <FirewallFix state={state} />
+          ) : (
+            <p className="muted">
+              {state.firewall ? 'Windows Firewall lets phones on this network reach LocalSync.' : 'LocalSync could not read the Windows Firewall settings.'}
+            </p>
+          )
         ) : (
           <>
             <p className="muted">If phones cannot connect, allow port {state.port} with the command for your firewall.</p>
@@ -786,6 +856,17 @@ function SettingsView({ state }: { state: ConsoleState }) {
               <code className="wrap">{state.caFingerprint}</code>
             </small>
           </div>
+        </div>
+      </section>
+
+      <section className="group">
+        <h2>This program</h2>
+        <div className="setting">
+          <div>
+            <b>Quit LocalSync</b>
+            <small>Phones cannot reach this PC until you open LocalSync again. A running sync stops and can continue later.</small>
+          </div>
+          <button className="button" onClick={() => act(() => admin('/quit'))}>Quit</button>
         </div>
       </section>
 

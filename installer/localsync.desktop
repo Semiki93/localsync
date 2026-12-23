@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=LocalSync
+Comment=Private phone-to-PC backup over your own network
+Exec="@APP@/localsync"
+Icon=@APP@/localsync.svg
+Terminal=false
+Categories=Utility;

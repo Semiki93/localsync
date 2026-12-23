@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
@@ -14,21 +15,42 @@ import java.nio.channels.SocketChannel
  */
 object Discovery {
     private const val WAIT_MS = 1500L
+    private val USB = Regex("(rndis|usb|ncm)\\d*")
+
+    /** Addresses of USB tethering. Android does not list it with the networks it is connected to. */
+    private fun cableAddresses(): List<Inet4Address> = try {
+        NetworkInterface.getNetworkInterfaces().asSequence()
+            .filter { USB.matches(it.name) && it.isUp }
+            .flatMap { it.inetAddresses.asSequence() }
+            .filterIsInstance<Inet4Address>()
+            .filter { it.isSiteLocalAddress }
+            .toList()
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /** True when the PC at this address is reached through the USB cable. */
+    fun isCable(host: String) = cableAddresses().any { host.startsWith(it.hostAddress!!.substringBeforeLast('.') + ".") }
+
+    fun cableHosts() = openHosts(cableAddresses())
 
     private fun ownAddresses(context: Context): List<Inet4Address> {
         val manager = context.getSystemService(ConnectivityManager::class.java)
         @Suppress("DEPRECATION")
-        return manager.allNetworks
+        val networks = manager.allNetworks
             .flatMap { manager.getLinkProperties(it)?.linkAddresses.orEmpty() }
             .mapNotNull { it.address as? Inet4Address }
             .filter { it.isSiteLocalAddress }
+        return (cableAddresses() + networks)
             // Wi-Fi and Ethernet can share one network.
             .distinctBy { it.address.take(3) }
     }
 
-    fun openHosts(context: Context): List<String> {
+    fun openHosts(context: Context) = openHosts(ownAddresses(context))
+
+    private fun openHosts(from: List<Inet4Address>): List<String> {
         val found = ArrayList<String>()
-        for (own in ownAddresses(context)) {
+        for (own in from) {
             val base = own.address
             Selector.open().use { selector ->
                 for (last in 1..254) {

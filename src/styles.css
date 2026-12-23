@@ -123,6 +123,7 @@ input::placeholder { color: var(--ink-soft); opacity: 1; }
   background: color-mix(in oklab, var(--tone) 13%, var(--surface));
 }
 .notice > svg { color: var(--tone); }
+.notice-error { display: block; margin-top: 6px; color: var(--bad); }
 .notice > span { flex: 1 1 220px; }
 
 .list > li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 0; border-bottom: 1px solid var(--line); }

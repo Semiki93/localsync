@@ -8,7 +8,13 @@ import { hash, startApp } from './client.ts'
 
 const shots = join(import.meta.dirname, '..', 'test-results')
 mkdirSync(shots, { recursive: true })
-const app = await startApp(48320)
+let open = false
+const app = await startApp(48320, undefined, undefined, {
+  readFirewall: async () => ({ state: { network: 'Cafe', isPublic: true, open, blocked: false }, profile: 'Public' }),
+  openFirewall: async () => {
+    open = true
+  },
+})
 const browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' })
 const problems: string[] = []
 
@@ -43,7 +49,10 @@ try {
 
   await pc.goto(app.console)
   await pc.getByAltText(/QR code/).waitFor()
+  await pc.getByText('Windows Firewall is blocking phones.').waitFor()
   await shot(pc, 'pc-first-run')
+  await pc.getByRole('button', { name: 'Allow phones' }).click()
+  await pc.getByText('Windows Firewall is blocking phones.').waitFor({ state: 'detached' })
 
   await phone.goto(app.lan)
   await phone.getByLabel('Name of this phone').fill('Pixel 9')

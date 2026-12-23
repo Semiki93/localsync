@@ -80,6 +80,15 @@ export interface DeviceView {
   files: number
   bytes: number
   online: boolean
+  /** Syncs from this phone start without asking. */
+  autoAccept: boolean
+}
+
+export interface RestoreView {
+  id: string
+  deviceName: string
+  /** Newest first. */
+  backups: { id: string; deviceName: string; savedAt: number; count: number }[]
 }
 
 export interface SessionRow {
@@ -114,7 +123,18 @@ export interface LedgerRow {
   status: 'verified' | 'failed' | 'deleted_on_pc'
 }
 
+export interface FirewallState {
+  network: string
+  isPublic: boolean
+  /** Phones can reach this PC. */
+  open: boolean
+  /** A rule for this program blocks it, which an extra allow rule cannot fix. */
+  blocked: boolean
+}
+
 export interface ConsoleState {
+  /** Null when unknown or not on Windows. */
+  firewall: FirewallState | null
   pcName: string
   platform: string
   addresses: string[]
@@ -125,6 +145,7 @@ export interface ConsoleState {
   devices: DeviceView[]
   pairing: { id: string; name: string; code: string; address: string }[]
   syncs: SyncView[]
+  restores: RestoreView[]
   sessions: SessionRow[]
   library: Record<Category, CategoryTotals>
 }

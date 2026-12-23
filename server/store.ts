@@ -16,6 +16,7 @@ export interface DeviceRow {
   folder: string
   public_key: string
   paired_at: number
+  auto_accept: number
 }
 
 interface StoredFile {
@@ -43,7 +44,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL,
-        public_key TEXT NOT NULL, paired_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+        public_key TEXT NOT NULL, paired_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
+        auto_accept INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS sync_ledger (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,6 +73,10 @@ export class Store {
         skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0
       );
     `)
+    const columns = this.db.prepare('PRAGMA table_info(devices)').all() as { name: string }[]
+    if (!columns.some((c) => c.name === 'auto_accept')) {
+      this.db.exec('ALTER TABLE devices ADD COLUMN auto_accept INTEGER NOT NULL DEFAULT 0')
+    }
     this.db
       .prepare(`UPDATE sessions SET status = 'interrupted', ended_at = ? WHERE status IN ('waiting', 'accepted', 'transferring')`)
       .run(Date.now())
@@ -105,11 +111,11 @@ export class Store {
     return row?.folder
   }
 
-  addDevice(d: DeviceRow) {
+  addDevice(d: Omit<DeviceRow, 'auto_accept'>) {
     this.db
       .prepare(
         `INSERT INTO devices (id, name, folder, public_key, paired_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, paired_at = excluded.paired_at, revoked = 0`,
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, paired_at = excluded.paired_at, revoked = 0, auto_accept = 0`,
       )
       .run(d.id, d.name, d.folder, d.public_key, d.paired_at)
   }
@@ -118,15 +124,29 @@ export class Store {
     this.db.prepare('UPDATE devices SET revoked = 1 WHERE id = ?').run(id)
   }
 
+  setAutoAccept(id: string, on: boolean) {
+    this.db.prepare('UPDATE devices SET auto_accept = ? WHERE id = ? AND revoked = 0').run(on ? 1 : 0, id)
+  }
+
+  /** Includes phones that are no longer paired, because an old phone is what people restore from. */
+  contactFolders() {
+    return this.db
+      .prepare(
+        `SELECT DISTINCT d.name, d.folder, l.root FROM sync_ledger l JOIN devices d ON d.id = l.device_id
+         WHERE l.category = 'contact' AND l.status != 'failed'`,
+      )
+      .all() as unknown as { name: string; folder: string; root: string }[]
+  }
+
   devices() {
     return this.db
       .prepare(
-        `SELECT d.id, d.name, d.folder, d.paired_at AS pairedAt, MAX(l.synced_at) AS lastSyncAt,
+        `SELECT d.id, d.name, d.folder, d.paired_at AS pairedAt, d.auto_accept AS autoAccept, MAX(l.synced_at) AS lastSyncAt,
            COUNT(l.id) AS files, COALESCE(SUM(l.file_size), 0) AS bytes
          FROM devices d LEFT JOIN sync_ledger l ON l.device_id = d.id AND l.status = 'verified'
          WHERE d.revoked = 0 GROUP BY d.id ORDER BY d.paired_at DESC`,
       )
-      .all() as unknown as { id: string; name: string; folder: string; pairedAt: number; lastSyncAt: number | null; files: number; bytes: number }[]
+      .all() as unknown as { id: string; name: string; folder: string; pairedAt: number; autoAccept: number; lastSyncAt: number | null; files: number; bytes: number }[]
   }
 
   /** Verified copy for this fingerprint that still exists on disk. Notes files removed from the PC. */

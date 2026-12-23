@@ -4,7 +4,6 @@ import { readdir } from 'node:fs/promises'
 import { BlockList, isIPv4 } from 'node:net'
 import { homedir, networkInterfaces } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { LAN_PORT } from '../shared/protocol.ts'
 
 const windows = process.platform === 'win32'
 const VIRTUAL = /vethernet|docker|veth|virtualbox|vmware|wsl|^br-|virbr/i
@@ -51,14 +50,6 @@ export function openUrl(url: string) {
 export function revealFile(path: string) {
   if (windows) run('explorer.exe', [`/select,"${path}"`], true)
   else run('xdg-open', [dirname(path)])
-}
-
-/** Asks Windows for permission, then opens the port to the local subnet on private networks only. */
-export function addFirewallRule() {
-  if (!windows) return false
-  const rule = `advfirewall firewall add rule name=LocalSync dir=in action=allow protocol=TCP localport=${LAN_PORT} profile=private remoteip=localsubnet`
-  run('powershell.exe', ['-NoProfile', '-Command', `Start-Process netsh -Verb RunAs -WindowStyle Hidden -ArgumentList '${rule}'`])
-  return true
 }
 
 /** Keeps the PC awake while at least one transfer holds the guard. */

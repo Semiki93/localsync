@@ -4,7 +4,7 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createApp } from '../server/app.ts'
+import { createApp, type AppOptions } from '../server/app.ts'
 import {
   codeFromDigest,
   deviceProofText,
@@ -68,12 +68,12 @@ export function call(url: string, method = 'GET', body?: unknown, headers: Recor
   })
 }
 
-export async function startApp(lanPort: number, distDir = join(import.meta.dirname, '..', 'dist'), address = '127.0.0.2') {
+export async function startApp(lanPort: number, distDir = join(import.meta.dirname, '..', 'dist'), address = '127.0.0.2', extra: Partial<AppOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'localsync-test-'))
   const root = join(dir, 'backup')
   const consolePort = lanPort + 1
   const start = () =>
-    createApp({ dataDir: join(dir, 'data'), distDir, lanPort, consolePort, addresses: [{ address, prefix: 8 }] })
+    createApp({ dataDir: join(dir, 'data'), distDir, lanPort, consolePort, addresses: [{ address, prefix: 8 }], ...extra })
   let app = await start()
   const consoleBase = `http://localhost:${consolePort}`
   const admin = (path: string, method = 'POST', body?: unknown) =>

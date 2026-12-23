@@ -1,3 +1,4 @@
+import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { CONSOLE_PORT, LAN_PORT } from '../shared/protocol.ts'
 import { createApp } from './app.ts'
@@ -5,10 +6,18 @@ import { defaultDataDir, openUrl } from './system.ts'
 
 const consoleUrl = `http://localhost:${CONSOLE_PORT}/`
 const quiet = process.argv.includes('--background')
+const dataDir = process.env.LOCALSYNC_DATA ?? defaultDataDir()
+
+// The installed version has no console window, so a crash must leave a trace somewhere.
+process.on('uncaughtExceptionMonitor', (error) => {
+  mkdirSync(dataDir, { recursive: true })
+  appendFileSync(join(dataDir, 'error.log'), `${new Date().toISOString()} ${error.stack}\n`)
+})
 
 try {
   const app = await createApp({
-    dataDir: process.env.LOCALSYNC_DATA ?? defaultDataDir(),
+    dataDir,
+    onQuit: () => stop(),
     distDir: join(import.meta.dirname, '..', 'dist'),
     apkFile: join(import.meta.dirname, '..', 'android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk'),
     lanPort: LAN_PORT,
@@ -16,7 +25,7 @@ try {
     openConsole: true,
   })
   console.log(`LocalSync is running.\n\n  On this PC:  ${consoleUrl}`)
-  for (const address of app.addresses()) console.log(`  On a phone:  http://${address}:${LAN_PORT}/`)
+  for (const address of app.addresses()) console.log(`  On a phone:  http://${address}:${LAN_PORT}/get`)
   if (!app.addresses().length) console.log('  No private network found yet. Connect to Wi-Fi or Ethernet.')
   console.log('\nPress Ctrl+C to stop.')
   if (!quiet) openUrl(consoleUrl)

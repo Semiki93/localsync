@@ -32,6 +32,10 @@ class Media(val id: Long, val category: Category, val name: String, val path: St
 
 class Card(val name: String, val data: ByteArray, val fp: String)
 
+class Folder(val path: String, var files: Int = 0, var bytes: Long = 0) {
+    val name: String get() = path.trimEnd('/').substringAfterLast('/').ifEmpty { "Main storage" }
+}
+
 class Count(val total: Int, val fresh: Int, val bytes: Long)
 
 class Library(private val context: Context) {
@@ -57,8 +61,10 @@ class Library(private val context: Context) {
     /** Streams media newest first. Nothing is kept in memory and no file is opened. */
     fun eachMedia(category: Category, visit: (item: Media, synced: Boolean) -> Unit) {
         if (!canReadMedia) return
-        val extras = store.flag(Flag.EXTRAS, false)
-        val table = if (category == Category.PHOTO) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        val rule = store.folderRule(category)
+        var lastFolder: String? = null
+        var included = false
+        val table = table(category)
         val columns = arrayOf(
             MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH,
             MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.DATE_TAKEN,
@@ -70,7 +76,11 @@ class Library(private val context: Context) {
                     val id = c.getLong(0)
                     val folder = c.getString(2).orEmpty()
                     while (more && known.getLong(0) > id) more = known.moveToNext()
-                    if (!extras && (folder.contains("screenshot", true) || folder.contains("whatsapp", true))) continue
+                    if (folder != lastFolder) {
+                        lastFolder = folder
+                        included = rule.includes(folder)
+                    }
+                    if (!included) continue
                     val name = c.getString(1) ?: "$id"
                     val modified = c.getLong(4)
                     val taken = if (c.isNull(5)) modified * 1000 else c.getLong(5)
@@ -79,6 +89,29 @@ class Library(private val context: Context) {
                 }
             }
         }
+    }
+
+    /** Unchanged files that the PC has confirmed. */
+    fun backedUp(): List<Media> = ArrayList<Media>().apply {
+        for (category in listOf(Category.PHOTO, Category.VIDEO)) eachMedia(category) { item, synced -> if (synced) add(item) }
+    }
+
+    private fun table(category: Category) =
+        if (category == Category.PHOTO) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+
+    /** Every folder with files of this kind, largest first. */
+    fun folders(category: Category): List<Folder> {
+        if (!canReadMedia) return emptyList()
+        val found = HashMap<String, Folder>()
+        val columns = arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE)
+        resolver.query(table(category), columns, "${MediaStore.MediaColumns.SIZE} > 0", null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val folder = found.getOrPut(c.getString(0).orEmpty()) { Folder(c.getString(0).orEmpty()) }
+                folder.files++
+                folder.bytes += c.getLong(1)
+            }
+        }
+        return found.values.sortedWith(compareByDescending<Folder> { it.files }.thenBy { it.path })
     }
 
     fun count(category: Category): Count {

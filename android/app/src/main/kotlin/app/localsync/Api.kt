@@ -22,6 +22,7 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
@@ -122,10 +123,10 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
     private var ca: X509Certificate? = trust?.let {
         CertificateFactory.getInstance("X.509").generateCertificate(Base64.decode(it.ca, Base64.DEFAULT).inputStream()) as X509Certificate
     }
-    private var token = ""
-
     @Volatile
-    private var open: HttpURLConnection? = null
+    private var token = ""
+    private val signingIn = Any()
+    private val open: MutableSet<HttpURLConnection> = ConcurrentHashMap.newKeySet()
 
     private val sockets = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf(object : X509TrustManager {
@@ -144,9 +145,9 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
         }), null)
     }.socketFactory
 
-    /** Ends a running call from another thread. */
+    /** Ends all running calls from another thread. */
     fun abort() {
-        open?.disconnect()
+        for (connection in open) connection.disconnect()
     }
 
     fun call(
@@ -167,7 +168,7 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
         connection.requestMethod = method
         connection.useCaches = false
         for ((key, value) in headers) connection.setRequestProperty(key, value)
-        open = connection
+        open += connection
         try {
             if (write != null) {
                 connection.doOutput = true
@@ -190,7 +191,7 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
             // Platform code can throw these when a connection is cut from another thread.
             throw IOException(e)
         } finally {
-            open = null
+            open -= connection
         }
     }
 
@@ -216,12 +217,13 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
     }
 
     fun <T> authed(work: (Map<String, String>) -> T): T {
-        if (token.isEmpty()) signIn()
+        if (token.isEmpty()) synchronized(signingIn) { if (token.isEmpty()) signIn() }
+        val used = token
         return try {
-            work(mapOf("Authorization" to "Bearer $token"))
+            work(mapOf("Authorization" to "Bearer $used"))
         } catch (e: ApiError) {
             if (e.status != 401) throw e
-            signIn()
+            synchronized(signingIn) { if (token == used) signIn() }
             work(mapOf("Authorization" to "Bearer $token"))
         }
     }

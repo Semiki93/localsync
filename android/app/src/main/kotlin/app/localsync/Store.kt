@@ -111,15 +111,39 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "l
             }
         }
 
+    fun folderRule(category: Category) = FolderRule(
+        prefs.getStringSet("foldersOn_${category.key}", null).orEmpty(),
+        prefs.getStringSet("foldersOff_${category.key}", null).orEmpty(),
+        flag("foldersNew_${category.key}", true),
+        flag(Flag.EXTRAS, false),
+    )
+
+    fun setFolders(category: Category, on: Set<String>, off: Set<String>, includeNew: Boolean) = prefs.edit()
+        .putStringSet("foldersOn_${category.key}", on)
+        .putStringSet("foldersOff_${category.key}", off)
+        .putBoolean("foldersNew_${category.key}", includeNew)
+        .apply()
+
     fun flag(name: String, default: Boolean) = prefs.getBoolean(name, default)
     fun setFlag(name: String, value: Boolean) = prefs.edit().putBoolean(name, value).apply()
     fun time(name: String) = prefs.getLong(name, 0)
     fun setTime(name: String, value: Long) = prefs.edit().putLong(name, value).apply()
 }
 
+/** Which folders are backed up. Folders without a choice follow [includeNew]. */
+class FolderRule(val on: Set<String>, val off: Set<String>, val includeNew: Boolean, private val extras: Boolean) {
+    fun includes(folder: String) = when (folder) {
+        in on -> true
+        in off -> false
+        else -> includeNew && (extras || !(folder.contains("screenshot", true) || folder.contains("whatsapp", true)))
+    }
+}
+
 /** Setting names. */
 object Flag {
+    /** Set by version 1.0, before folders could be chosen one by one. */
     const val EXTRAS = "extras"
+    const val REMINDER = "reminder"
     const val CHARGING = "charging"
     const val OFFER_DELETE = "offerDelete"
 }

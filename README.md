@@ -1,73 +1,97 @@
 # LocalSync
 
-Back up photos, videos and contacts from an Android phone to your own Windows or Linux PC over your home network. No cloud, no account.
+Back up photos, videos and contacts from an Android phone to your own Windows or Linux PC, over your home network or a USB cable. No cloud, no account.
 
-LocalSync is one progressive web app with two faces, plus a small receiver that runs on the PC:
+- **You decide.** The phone asks, and nothing is copied until you accept on the PC. You can turn on automatic approval for a phone you trust.
+- **Only new files.** Files that are already on the PC are skipped. Interrupted copies continue where they stopped.
+- **Checked copies.** Every file is compared with its SHA-256 checksum before it counts as backed up.
+- **Your folders.** Pick folders for photos and videos separately.
+- **Contacts too.** They are saved as standard vCard files, and can be restored to a new phone.
 
-- **On the PC** it opens as a console at `http://localhost:48201`. You approve phones and syncs there.
-- **On the phone** it opens from the PC's own address. You choose what to copy and request a sync there.
+LocalSync has two parts: a small receiver on the PC, which you control in the browser at `http://localhost:48201`, and an app on the phone. There is also a web version for phones where you do not want to install the app.
 
-## Start
+## Install
 
-Windows: double-click `start.cmd`. Linux: run `sh start.sh`. Both need Node.js 24 or newer (`start.cmd` also accepts a copy in `.tools\node`).
+These packages bring their own Node.js. You can build them yourself, see [Build the packages](#build-the-packages).
 
-1. Scan the code in the console with your phone and open it in Chrome.
-2. Install the certificate as shown. This is optional, but Chrome needs it to install the app.
-3. Compare the six-digit code on both screens and choose **Codes match** on the PC.
-4. Add your `DCIM` folder on the phone, then choose **Request sync on PC** and accept it on the PC.
+| File | For |
+| --- | --- |
+| `LocalSync-Setup-<version>.exe` | Windows 10 and 11, 64-bit. Needs no administrator rights. |
+| `localsync_<version>_amd64.deb` | Debian, Ubuntu and Mint: `sudo apt install ./localsync_<version>_amd64.deb` |
+| `localsync-<version>-linux-x64.tar.gz` | Other 64-bit Linux systems: unpack it and run `./install.sh`. Needs `libatomic`. |
 
-If the phone cannot connect, use **Settings > Add firewall rule** in the console. Reserve a fixed address for the PC in your router, because the phone app belongs to that address.
+The Windows installer is not signed, so SmartScreen may warn about it.
 
-Add `--background` to start without opening the console. It opens by itself when a phone asks for something.
+To run from source instead, install Node.js 24 or newer, then double-click `start.cmd` on Windows or run `sh start.sh` on Linux.
 
-## Android app
+## Connect a phone
 
-`android/` holds a native app for Android 10 and newer. It talks to the same receiver as the web version. It uses plain Kotlin and the Android framework, without Compose, AndroidX or other libraries.
+1. Join the same Wi-Fi on the phone and the PC.
+2. Scan the code in the console and tap **Download Android app**. It needs Android 10 or newer.
+3. Open the app and choose your PC.
+4. Compare the six-digit code on both screens and choose **Codes match** on the PC.
+5. Choose **Request sync on PC** in the app and accept it on the PC.
 
-Build it with a JDK 17 and the Android SDK:
+On Windows, the console tells you when the firewall blocks phones. Choose **Allow phones** to fix it. The rule covers private networks, and public ones only if this PC is on one at that moment.
 
-```sh
-cd android
-./gradlew assembleRelease
-```
+## Use
 
-The receiver offers the finished APK on its setup page, so you can scan the code in the console and install it from there. You can also use `adb install android/app/build/outputs/apk/release/app-release.apk`.
+**Folders.** Choose **Choose folders** in the app. Screenshots and WhatsApp folders are off until you turn them on.
 
-Release builds are signed with `android/localsync.keystore` and `android/keystore.properties`. Git ignores both. Back them up: without them you cannot update an installed app, only reinstall it.
+**Restore contacts.** Pair the new phone with the same PC and open **Settings > Restore contacts** in the app. Then pick a backup on the PC. Matching contacts are not added twice.
+
+**USB cable.** Connect the phone, open **Settings > Use a USB cable** in the app and turn on USB tethering. Go back to LocalSync after about 15 seconds. Keep Wi-Fi on, because the PC can also use the phone's internet connection.
+
+**Free up space.** The app can delete originals after the PC confirms that it has them. Android always asks first. Deleting is permanent on the phone, so keep a second copy of anything important.
+
+**Quit.** Choose **Settings > Quit LocalSync** in the console.
+
+Backups go to `LocalSync` in your home folder unless you change it. Settings, keys and the list of copied files are in `%LOCALAPPDATA%\LocalSync` or `~/.local/share/localsync`. Uninstalling keeps both. If you added the Windows Firewall rule, remove "LocalSync" from the inbound rules yourself.
+
+## Security
+
+- The receiver only listens on private network addresses and only answers devices on the same network.
+- Connections use TLS. The phone and the PC each have a signing key, and the pairing code confirms both.
+- The Android app only accepts the certificate of the PC it was paired with.
+- The first web page and the app download travel over plain HTTP. Pair at home, not on public Wi-Fi.
+- Backups are stored as normal files and are not encrypted on the PC.
+
+## Limits of the web version
+
+Browsers cannot read the whole gallery or all contacts, so you add folders or files yourself. They also cannot copy in the background, search the network for the PC, delete originals or restore contacts. The Android app does all of these.
 
 ## Develop
 
 ```sh
 npm install
 npm run build
+npm start
 npm test           # receiver and contact format
-npm run test:ui    # full flow in Edge (Windows) or Chrome, add "-- --dark" for dark mode
+npm run test:ui    # full web flow in Edge (Windows) or Chrome
 ```
 
 | Path | Contents |
 | --- | --- |
-| `server/` | Receiver: certificates, pairing, transfers, ledger, console API |
-| `android/` | Native Android app |
-| `src/phone/` | Phone web app |
+| `server/` | Receiver: certificates, pairing, transfers, console API |
+| `android/` | Android app in plain Kotlin, without other libraries |
 | `src/console/` | PC console |
+| `src/phone/` | Web version for phones |
 | `shared/protocol.ts` | Types and message formats used by both sides |
+| `installer/` | Windows and Linux packages |
 
-Settings, keys and the SQLite ledger are in `%LOCALAPPDATA%\LocalSync` or `~/.local/share/localsync`. Set `LOCALSYNC_DATA` to use another folder. Backups go to `LocalSync` in your home folder unless you change it.
+Set `LOCALSYNC_DATA` to keep settings and keys in another folder. Add `--background` to start without opening the console.
 
-## Where the web app differs from the PRD
+### Build the Android app
 
-The Android app covers the gallery, contacts, discovery, certificate pinning, copying in the background and deleting originals. The rows on HTTP/2, the Wi-Fi lock and the system tray apply to it too.
+You need a JDK 17 and the Android SDK.
 
-| PRD | Here | Reason |
-| --- | --- | --- |
-| Reads the whole media library | You add folders once, or pick files | Browsers have no access to MediaStore |
-| Reads all contacts | Contact picker, or import a `.vcf` export | Browsers have no access to ContactsContract |
-| mDNS discovery | QR code or typed address | Browsers cannot search the network |
-| Mutual TLS with pinned certificates | TLS, plus a signing key on each side that is pinned when pairing | Web pages cannot use client certificates this way |
-| HTTP/2 | HTTP/1.1 with one reused connection | Files are sent one at a time, so multiplexing adds nothing |
-| Background sync | Keep the app open while copying | Browsers pause pages in the background |
-| Trusted Wi-Fi lock | The phone checks the PC's pinned key instead | Browsers cannot read the Wi-Fi name |
-| Delete originals prompt | Left out | Deleting from a web page is too risky without testing on real phones |
-| System tray | Installable console with notifications | Needs a native shell |
+```sh
+cd android
+./gradlew assembleRelease
+```
 
-The first connection trusts the page and certificate that the PC serves over your network. Pair at home, not on public Wi-Fi. You can compare the certificate fingerprint under **Settings** in the console.
+The receiver offers the finished APK on its download page. To sign it with your own key, put `localsync.keystore` in `android/`, next to a `keystore.properties` file with `file`, `alias` and `password`. Without them the build uses the debug key. Git ignores both files. Keep a backup, because an installed app can only be updated with the same key.
+
+### Build the packages
+
+Build the Android app first, then run `npm run package`. The files appear in `release/`. The Windows installer can only be built on Windows.

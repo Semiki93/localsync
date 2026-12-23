@@ -1,10 +1,8 @@
 node_modules/
 dist/
-.tools/
-.opencode/skills/
-.taste-skill/
-.impeccable/
+release/
 test-results/
+.tools/
 *.log
 android/.gradle/
 android/.kotlin/

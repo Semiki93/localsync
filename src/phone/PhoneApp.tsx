@@ -634,6 +634,9 @@ function Pairing({ wrongPc, onPaired }: { wrongPc: boolean; onPaired: () => void
       ) : (
         <form onSubmit={pair}>
           <h1>Pair with your PC</h1>
+          <p>
+            This is the web version. <a href="/get">Get the Android app</a> to copy your whole gallery in the background.
+          </p>
           <p>Photos, videos and contacts go straight to this computer over your own network.</p>
           {wrongPc && <Notice tone="bad">This PC is not the one you paired with. Only continue if you reinstalled LocalSync there.</Notice>}
           <label className="field">

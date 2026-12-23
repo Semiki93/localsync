@@ -8,13 +8,14 @@ import { extname, isAbsolute, join, normalize, resolve } from 'node:path'
 import type { ConsoleState, FolderTemplate, Settings } from '../shared/protocol.ts'
 import { Certificates } from './certs.ts'
 import { Devices } from './devices.ts'
+import { openFirewall, readFirewall } from './firewall.ts'
 import { hashFile, insideRoot } from './files.ts'
 import { Identity } from './identity.ts'
+import { Restores } from './restores.ts'
 import { Store } from './store.ts'
 import { HttpError, SyncManager } from './syncs.ts'
 import {
   SleepGuard,
-  addFirewallRule,
   defaultRoot,
   lanAddresses,
   listFolders,
@@ -34,6 +35,9 @@ export interface AppOptions {
   /** Replaces network detection, used by the tests. */
   addresses?: LanAddress[]
   openConsole?: boolean
+  onQuit?: () => void
+  readFirewall?: typeof readFirewall
+  openFirewall?: typeof openFirewall
 }
 
 type Handler = (c: { req: IncomingMessage; res: ServerResponse; params: string[]; query: URLSearchParams }) => unknown
@@ -107,7 +111,23 @@ export async function createApp(options: AppOptions) {
   }
 
   const syncs = new SyncManager(store, identity, () => settings, changed)
+  const restores = new Restores(store, changed)
   const devices = new Devices(store, identity, certificates.fingerprint, changed)
+
+  // Tests use made-up addresses, so they only look at the firewall when they bring their own.
+  const checkFirewall = options.readFirewall ?? (options.addresses ? async () => null : readFirewall)
+  let firewall: Awaited<ReturnType<typeof readFirewall>> = null
+  let firewallAt = 0
+  let firewallCheck: Promise<void> | null = null
+  const refreshFirewall = () =>
+    (firewallCheck ??= (async () => {
+      // A USB cable adds a second network, which can have its own firewall profile.
+      const checks = await Promise.all(addresses.map((a) => checkFirewall(a.address)))
+      firewall = checks.find((c) => c && !c.state.open) ?? checks.find((c) => c) ?? null
+      firewallAt = Date.now()
+      firewallCheck = null
+      changed()
+    })())
 
   const callForAttention = () => {
     if (options.openConsole && !consoles.size) openUrl(`http://localhost:${options.consolePort}/`)
@@ -126,6 +146,7 @@ export async function createApp(options: AppOptions) {
 
   async function consoleState(): Promise<ConsoleState> {
     return {
+      firewall: firewall?.state ?? null,
       pcName,
       platform: process.platform,
       addresses: addresses.map((a) => a.address),
@@ -133,9 +154,10 @@ export async function createApp(options: AppOptions) {
       caFingerprint: certificates.fingerprint,
       settings,
       disk: await diskSpace(),
-      devices: store.devices().map((d) => ({ ...d, online: devices.isOnline(d.id) })),
+      devices: store.devices().map((d) => ({ ...d, autoAccept: !!d.autoAccept, online: devices.isOnline(d.id) })),
       pairing: devices.pendingPairings(),
       syncs: syncs.views(),
+      restores: restores.views(),
       sessions: store.sessions(100),
       library: store.library(),
     }
@@ -230,9 +252,21 @@ export async function createApp(options: AppOptions) {
     ['POST', /^\/v1\/sync\/request$/, async ({ req }) => {
       const device = devices.authorize(req.headers.authorization)
       const result = await syncs.request(device, await readJson(req, 96 << 20))
+      try {
+        if (!device.auto_accept) throw new Error('Ask first')
+        await syncs.accept(result.requestId)
+      } catch {
+        // Also when space is short: the console then explains what to do.
+        callForAttention()
+      }
+      return result
+    }],
+    ['POST', /^\/v1\/contacts\/restore$/, async ({ req }) => {
+      const result = await restores.request(devices.authorize(req.headers.authorization))
       callForAttention()
       return result
     }],
+    ['GET', /^\/v1\/contacts\/restore\/(\w+)$/, ({ req, params }) => restores.poll(devices.authorize(req.headers.authorization).id, params[0])],
     ['GET', /^\/v1\/sync\/request\/(\w+)$/, ({ req, params }) => syncs.poll(devices.authorize(req.headers.authorization).id, params[0])],
     ['POST', /^\/v1\/sync\/cancel$/, async ({ req }) => {
       const device = devices.authorize(req.headers.authorization)
@@ -251,6 +285,7 @@ export async function createApp(options: AppOptions) {
       res.writeHead(200, { ...SECURITY, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
       res.write(`data: ${JSON.stringify(await consoleState())}\n\n`)
       consoles.add(res)
+      if (Date.now() - firewallAt > 10_000) void refreshFirewall()
       req.on('close', () => consoles.delete(res))
     }],
     ['POST', /^\/admin\/pairing\/(\w+)\/(approve|reject)$/, ({ params }) => devices.resolvePairing(params[0], params[1] === 'approve')],
@@ -258,9 +293,16 @@ export async function createApp(options: AppOptions) {
     ['POST', /^\/admin\/syncs\/(\w+)\/decline$/, ({ params }) => syncs.decline(params[0])],
     ['POST', /^\/admin\/syncs\/(\w+)\/cancel$/, ({ params }) => syncs.cancel(params[0])],
     ['GET', /^\/admin\/syncs\/(\w+)\/items$/, ({ params }) => syncs.items(params[0])],
+    ['POST', /^\/admin\/restores\/(\w+)\/approve$/, async ({ req, params }) => restores.resolve(params[0], String((await readJson(req)).backup))],
+    ['POST', /^\/admin\/restores\/(\w+)\/decline$/, ({ params }) => restores.resolve(params[0], null)],
+    ['PUT', /^\/admin\/devices\/(\w+)$/, async ({ req, params }) => {
+      store.setAutoAccept(params[0], (await readJson(req)).autoAccept === true)
+      changed()
+    }],
     ['DELETE', /^\/admin\/devices\/(\w+)$/, ({ params }) => {
       devices.revoke(params[0])
       syncs.dropDevice(params[0])
+      restores.dropDevice(params[0])
     }],
     ['PUT', /^\/admin\/settings$/, async ({ req }) => updateSettings(await readJson(req))],
     ['GET', /^\/admin\/folders$/, async ({ query }) => {
@@ -285,7 +327,19 @@ export async function createApp(options: AppOptions) {
       revealFile(path)
     }],
     ['GET', /^\/admin\/export\.(csv|json)$/, ({ params, res }) => exportFiles(params[0], res)],
-    ['POST', /^\/admin\/firewall$/, () => ({ started: addFirewallRule() })],
+    // Waits a moment, so the answer still reaches the console.
+    ['POST', /^\/admin\/quit$/, () => void setTimeout(() => options.onQuit?.(), 300)],
+    ['POST', /^\/admin\/firewall$/, async () => {
+      if (!firewall) throw new HttpError(409, 'no_firewall', 'LocalSync could not read the Windows Firewall settings.')
+      try {
+        await (options.openFirewall ?? openFirewall)(firewall.profile)
+      } catch {
+        throw new HttpError(409, 'not_allowed', 'The rule was not added, because Windows did not get your permission.')
+      }
+      await firewallCheck
+      await refreshFirewall()
+      if (!firewall?.state.open) throw new HttpError(409, 'still_blocked', 'Windows still blocks phones. A security policy or another rule may be in the way.')
+    }],
   ]
 
   function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string) {
@@ -391,7 +445,7 @@ export async function createApp(options: AppOptions) {
   async function bindLan() {
     const next = options.addresses ?? lanAddresses()
     const key = (list: LanAddress[]) => list.map((a) => a.address).sort().join()
-    if (key(next) === key(addresses) && tlsServer) return
+    if (key(next) === key(addresses) && tlsServer && next.every((a) => listeners.has(a.address))) return
     addresses = next
     inSubnet = subnetCheck(next)
     const credentials = await certificates.issue(next.map((a) => a.address), pcName.toLowerCase())
@@ -418,6 +472,7 @@ export async function createApp(options: AppOptions) {
       server.on('error', (e) => console.error(e))
       listeners.set(address, server)
     }
+    void refreshFirewall()
     changed()
   }
 
@@ -428,6 +483,8 @@ export async function createApp(options: AppOptions) {
   })
   const networkTimer = setInterval(() => {
     bindLan().catch((e) => console.error('Could not follow the network change:', e.message))
+    // Reading the firewall starts a helper process, so only do it while someone is waiting for a fix.
+    if (consoles.size && firewall && !firewall.state.open && Date.now() - firewallAt > 25_000) void refreshFirewall()
     changed()
   }, 10_000)
 

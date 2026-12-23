@@ -2,7 +2,9 @@ package app.localsync
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -39,7 +41,12 @@ import android.widget.ScrollView
 import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.Executors
+
+private const val DELETE_BATCH = 1000
 
 class MainActivity : Activity() {
     private enum class Tab(val label: String, val icon: Int) {
@@ -49,6 +56,9 @@ class MainActivity : Activity() {
     }
 
     private enum class Link { CONNECTING, ONLINE, OFFLINE, UNPAIRED }
+
+    /** Screens that cover the tabs until they are closed. */
+    private enum class Page { FOLDERS, RESTORE }
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
@@ -68,6 +78,16 @@ class MainActivity : Activity() {
     private var code = ""
     private var pairError = ""
     private var pairAttempt = 0
+
+    private var page: Page? = null
+    private var folders: Map<Category, List<Folder>>? = null
+
+    // Restore screen
+    private var restoreAttempt = 0
+    private var restoreShape = JointView.Shape.ASKING
+    private var restoreTitle = ""
+    private var restoreText = ""
+    private var updateRestore: (() -> Unit)? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -131,6 +151,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         pairAttempt++
+        restoreAttempt++
         io.shutdownNow()
         super.onDestroy()
     }
@@ -141,6 +162,7 @@ class MainActivity : Activity() {
         when {
             p != null && !p.phase.running -> closeSync()
             code.isNotEmpty() -> stopPairing()
+            p == null && page != null -> closePage()
             p == null && tab != Tab.BACKUP -> select(Tab.BACKUP)
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
@@ -190,26 +212,33 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Tries the last address first. If the PC moved, its pinned key identifies it anywhere on the network. */
+    private fun reachAt(hosts: List<String>, trust: Trust): Pair<Api, Pc>? {
+        for (host in hosts) {
+            if (host == trust.host) continue
+            try {
+                val api = Api(host, trust, 1500)
+                val status = api.status()
+                store.trust = trust.copy(host = host)
+                return api to status
+            } catch (_: Exception) {
+                // Another PC.
+            }
+        }
+        return null
+    }
+
+    /**
+     * Prefers a USB cable, then the last address. If the PC moved, its pinned key identifies it anywhere on the network.
+     */
     private fun reach(trust: Trust): Pair<Api, Pc> {
+        if (!Discovery.isCable(trust.host)) reachAt(Discovery.cableHosts(), trust)?.let { return it }
         try {
             val api = Api(trust.host, trust)
             return api to api.status()
         } catch (e: ApiError) {
             throw e
         } catch (e: Exception) {
-            for (host in Discovery.openHosts(this)) {
-                if (host == trust.host) continue
-                try {
-                    val api = Api(host, trust, 1500)
-                    val status = api.status()
-                    store.trust = trust.copy(host = host)
-                    return api to status
-                } catch (_: Exception) {
-                    // Another PC.
-                }
-            }
-            throw e
+            return reachAt(Discovery.openHosts(this), trust) ?: throw e
         }
     }
 
@@ -278,6 +307,97 @@ class MainActivity : Activity() {
         render()
     }
 
+    // Folders and restoring
+
+    private fun closePage() {
+        restoreAttempt++
+        page = null
+        render()
+        recount()
+    }
+
+    private fun openFolders() {
+        page = Page.FOLDERS
+        folders = null
+        render()
+        Thread {
+            val result = runCatching { listOf(Category.PHOTO, Category.VIDEO).associateWith(library::folders) }.getOrDefault(emptyMap())
+            runOnUiThread {
+                folders = result
+                if (page == Page.FOLDERS && !isDestroyed) render()
+            }
+        }.start()
+    }
+
+    private fun startRestore() {
+        val trust = store.trust ?: return
+        val needed = arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS)
+        if (needed.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) return requestPermissions(needed, 4)
+        val attempt = ++restoreAttempt
+        val stopped = { attempt != restoreAttempt }
+        fun show(shape: JointView.Shape, title: String, text: String) = runOnUiThread {
+            if (stopped()) return@runOnUiThread
+            restoreShape = shape
+            restoreTitle = title
+            restoreText = text
+            updateRestore?.invoke()
+        }
+        page = Page.RESTORE
+        show(JointView.Shape.ASKING, "Asking your PC", "")
+        render()
+        Thread {
+            try {
+                val api = reach(trust).first
+                val id = api.send("/contacts/restore", JSONObject()).getString("restoreId")
+                show(JointView.Shape.ASKING, "Choose a backup on your PC", "Pick the contacts to restore there, then choose Send contacts. Keep this screen open.")
+                val vcf = awaitContacts(api, id, stopped) ?: return@Thread
+                show(JointView.Shape.JOINED, "Adding contacts", "Comparing with the contacts on this phone")
+                val result = ContactRestore(applicationContext).run(vcf, stopped) { done, total ->
+                    show(JointView.Shape.JOINED, "Adding contacts", "%,d of %,d added".format(done, total))
+                }
+                val notes = listOfNotNull(
+                    if (result.present > 0) "${plural(result.present, "contact")} already on this phone." else null,
+                    if (result.failed > 0) "${plural(result.failed, "contact")} could not be added." else null,
+                )
+                show(JointView.Shape.JOINED, if (result.added > 0) "${plural(result.added, "contact")} restored" else "No contacts added", notes.joinToString("\n"))
+            } catch (e: Exception) {
+                val reason = when (e) {
+                    is ApiError -> e.message.orEmpty()
+                    is IOException -> "The PC could not be reached. Check that both devices use the same Wi-Fi."
+                    else -> "Something went wrong on this phone. Contacts that were already added stay, and trying again skips them."
+                }
+                show(JointView.Shape.BROKEN, "Contacts not restored", reason)
+            }
+            runOnUiThread { if (!stopped()) restoreAttempt++ }
+        }.start()
+    }
+
+    /** Null when the user closed the screen. */
+    private fun awaitContacts(api: Api, id: String, stopped: () -> Boolean): String? {
+        var misses = 0
+        while (!stopped()) {
+            Thread.sleep(1000)
+            val poll = try {
+                api.get("/contacts/restore/$id").also { misses = 0 }
+            } catch (e: IOException) {
+                if (++misses > 5) throw e
+                continue
+            }
+            when (poll.getString("status")) {
+                "approved" -> return poll.getString("contacts")
+                "declined" -> throw ApiError(409, JSONObject().put("message", "The request was declined on the PC."))
+            }
+        }
+        return null
+    }
+
+    private fun openTethering() = try {
+        startActivity(Intent("android.settings.TETHER_SETTINGS"))
+    } catch (_: Exception) {
+        // Not every phone has a direct link to this page.
+        startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+    }
+
     // Permissions
 
     private fun ask(vararg permissions: String) = requestPermissions(permissions, 1)
@@ -298,6 +418,7 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(request: Int, permissions: Array<String>, results: IntArray) {
         if (request == 2) return SyncService.start(this).also { showSync() }
+        if (request == 4 && results.isNotEmpty() && results.all { it == 0 }) return startRestore()
         // After two refusals Android stops asking, so the only way left is the settings page.
         val refused = permissions.isNotEmpty() && results.all { it != 0 } && permissions.none { shouldShowRequestPermissionRationale(it) }
         if (refused) startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
@@ -327,6 +448,8 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    private var toDelete: List<Uri> = emptyList()
+
     private var updateSync: ((Progress) -> Unit)? = null
 
     /** Only runs while the sync screen is visible. */
@@ -335,17 +458,76 @@ class MainActivity : Activity() {
         val p = SyncService.progress ?: return
         updateSync?.invoke(p)
         if (visible && p.phase.running) main.postDelayed(::tick, 300)
+        if (visible && p.phase == Phase.COMPLETED && !p.offered && p.copied.isNotEmpty() && store.flag(Flag.OFFER_DELETE, false)) {
+            p.offered = true
+            offerDelete(p)
+        }
     }
 
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+
+    /** Leaves out files that changed after they were copied. */
     private fun offerDelete(p: Progress) {
+        val copied = synchronized(p.copied) { p.copied.toSet() }
+        background({ library.backedUp().map { it.uri }.filter { it in copied } }) { result ->
+            toDelete = result.getOrDefault(emptyList())
+            if (toDelete.isEmpty()) toast("These files changed or were already removed.") else deleteNext()
+        }
+    }
+
+    /** Android shows its own confirmation with previews, and limits how many files one question may cover. */
+    private fun deleteNext() {
         if (Build.VERSION.SDK_INT < 30) return
-        val uris = synchronized(p.copied) { p.copied.take(2000) }
-        // Android shows its own confirmation with previews before anything is deleted.
-        startIntentSenderForResult(MediaStore.createDeleteRequest(contentResolver, uris).intentSender, 3, null, 0, 0, 0)
+        try {
+            val question = MediaStore.createDeleteRequest(contentResolver, toDelete.take(DELETE_BATCH)).intentSender
+            startIntentSenderForResult(question, 3, null, 0, 0, 0)
+        } catch (_: Exception) {
+            toDelete = emptyList()
+            toast("Android did not allow deleting these files.")
+        }
     }
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        if (request == 3 && result == RESULT_OK) closeSync()
+        if (request != 3) return
+        if (result != RESULT_OK) {
+            toDelete = emptyList()
+            return
+        }
+        val deleted = toDelete.take(DELETE_BATCH).toSet()
+        toDelete = toDelete.drop(DELETE_BATCH)
+        SyncService.progress?.let { p -> synchronized(p.copied) { p.copied.removeAll(deleted) } }
+        when {
+            toDelete.isNotEmpty() -> deleteNext()
+            SyncService.progress?.phase?.running == false -> closeSync()
+            else -> recount()
+        }
+    }
+
+    /** Finds everything that is backed up, and asks the PC whether it still has each file. */
+    private fun freeUpSpace() {
+        val trust = store.trust ?: return
+        toast("Checking your files with the PC")
+        background({
+            val api = reach(trust).first
+            val items = library.backedUp().mapNotNull { item -> store.fingerprint(item)?.let { item to it } }
+            val safe = api.verified(items.map { it.second }.distinct())
+            items.filter { it.second in safe }.map { it.first }
+        }) { result ->
+            val items = result.getOrNull()
+            when {
+                items == null -> toast("The PC could not be reached, so nothing was deleted.")
+                items.isEmpty() -> toast("There are no backed up files to delete in your chosen folders.")
+                visible -> AlertDialog.Builder(this)
+                    .setTitle("Delete ${plural(items.size, "original")}?")
+                    .setMessage("Your PC has a verified copy of each one. This frees ${size(items.sumOf { it.size })} on this phone. Deleted files cannot be restored on the phone.")
+                    .setPositiveButton("Continue") { _, _ ->
+                        toDelete = items.map { it.uri }
+                        deleteNext()
+                    }
+                    .setNegativeButton("Keep them", null)
+                    .show()
+            }
+        }
     }
 
     // Screens
@@ -359,11 +541,14 @@ class MainActivity : Activity() {
         val scroll = (root.getChildAt(0) as? ViewGroup)?.let { group -> (0 until group.childCount).map(group::getChildAt).firstOrNull { it is ScrollView } }?.scrollY ?: 0
         val previous = root.tag
         updateSync = null
+        updateRestore = null
         root.removeAllViews()
         val key: Any
         val screen = when {
             SyncService.progress != null -> syncScreen(SyncService.progress!!).also { key = "sync" }
             link == Link.UNPAIRED -> pairScreen().also { key = "pair" }
+            page == Page.FOLDERS -> foldersScreen().also { key = Page.FOLDERS }
+            page == Page.RESTORE -> restoreScreen().also { key = Page.RESTORE }
             else -> tabScreen().also { key = tab }
         }
         root.tag = key
@@ -377,23 +562,99 @@ class MainActivity : Activity() {
         SyncService.progress?.let { updateSync?.invoke(it) }
     }
 
+    private fun LinearLayout.scrolling(build: LinearLayout.() -> Unit) = addView(
+        ScrollView(context).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(column(16, build))
+        },
+        LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f),
+    )
+
     private fun tabScreen() = column(0) {
-        addView(
-            ScrollView(context).apply {
-                isFillViewport = true
-                isVerticalScrollBarEnabled = false
-                addView(column(16) {
-                    when (tab) {
-                        Tab.BACKUP -> backup()
-                        Tab.HISTORY -> history()
-                        Tab.SETTINGS -> settings()
-                    }
-                })
-            },
-            LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f),
-        )
+        scrolling {
+            when (tab) {
+                Tab.BACKUP -> backup()
+                Tab.HISTORY -> history()
+                Tab.SETTINGS -> settings()
+            }
+        }
         if (tab == Tab.BACKUP) addView(callToAction())
         addView(navigation())
+    }
+
+    private fun foldersScreen() = column(0) {
+        scrolling {
+            text("Choose folders", 26, R.color.ink, bold = true, top = 8)
+            text("Only the folders you turn on are backed up. Files that are already on your PC stay there.", 16, R.color.ink_soft, top = 8)
+            val all = folders
+            if (all == null) text("Reading your folders", 16, R.color.ink_soft, top = 20)
+            else for ((category, list) in all) folderList(category, list)
+        }
+        addView(column(16) {
+            setBackgroundColor(getColor(R.color.surface))
+            addView(makeButton("Done", true) { closePage() }, spaced(0))
+        })
+    }
+
+    private fun LinearLayout.folderList(category: Category, list: List<Folder>) {
+        text(category.label, 20, R.color.ink, bold = true, top = 24)
+        if (list.isEmpty()) {
+            text("None on this phone", 16, R.color.ink_soft, top = 4)
+            return
+        }
+        val paths = list.map { it.path }.toSet()
+        addView(LinearLayout(context).apply {
+            fun every(name: String, on: Boolean) = addView(makeButton(name, false) {
+                val rule = store.folderRule(category)
+                val known = rule.on + rule.off + paths
+                store.setFolders(category, if (on) known else emptySet(), if (on) emptySet() else known, on)
+                render()
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+            every("Select all", true)
+            every("Select none", false)
+        }, spaced(8))
+        val rule = store.folderRule(category)
+        group {
+            for (folder in list) {
+                switchRow(folder.name, "${folder.path.trimEnd('/')}\n${plural(folder.files, category.one)}, ${size(folder.bytes)}", rule.includes(folder.path)) { on ->
+                    val now = store.folderRule(category)
+                    store.setFolders(
+                        category,
+                        if (on) now.on + folder.path else now.on - folder.path,
+                        if (on) now.off - folder.path else now.off + folder.path,
+                        now.includeNew,
+                    )
+                }
+                divider()
+            }
+            switchRow("New folders", "Include folders that appear later. Screenshots and WhatsApp stay off until you turn them on.", rule.includeNew) { on ->
+                // Folders listed here keep the state they show now.
+                val now = store.folderRule(category)
+                val (included, excluded) = paths.partition(now::includes)
+                store.setFolders(category, now.on + included, now.off + excluded, on)
+            }
+        }
+    }
+
+    private fun restoreScreen() = column(24) {
+        gravity = Gravity.CENTER_HORIZONTAL
+        keepScreenOn = true
+        val joint = JointView(context)
+        addView(joint, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(28) })
+        val title = text("", 26, R.color.ink, bold = true, top = 20).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val detail = text("", 16, R.color.ink_soft, top = 10).apply { gravity = Gravity.CENTER }
+        addView(Space(context), LinearLayout.LayoutParams(0, 0, 1f))
+        addView(makeButton("Close", false) { closePage() }, spaced(8))
+        updateRestore = {
+            joint.shape = restoreShape
+            title.set(restoreTitle)
+            detail.set(restoreText)
+        }
+        updateRestore?.invoke()
     }
 
     private fun LinearLayout.backup() {
@@ -405,7 +666,7 @@ class MainActivity : Activity() {
             text(store.trust?.pcName.orEmpty(), 24, R.color.on_shell, bold = true)
             text(
                 when {
-                    status != null -> "${store.trust?.host} · ${platform(status.platform)} · ${status.latency} ms"
+                    status != null -> "${if (Discovery.isCable(store.trust?.host.orEmpty())) "USB cable" else store.trust?.host} · ${platform(status.platform)} · ${status.latency} ms"
                     link == Link.CONNECTING -> "Connecting"
                     else -> "Out of reach. Check that LocalSync is running and both devices use the same Wi-Fi."
                 },
@@ -427,6 +688,11 @@ class MainActivity : Activity() {
                 addView(categoryRow(category))
             }
         }, spaced(16))
+        if (library.canReadMedia) button("Choose folders", top = 12) { openFolders() }
+        if (online && library.canReadContacts && counts[Category.CONTACT]?.total == 0) {
+            text("New phone? Your PC can send back the contacts you backed up.", 15, R.color.ink_soft, top = 16)
+            button("Restore contacts", top = 8) { startRestore() }
+        }
 
         if (library.onlySelected) {
             text("Android only shares the photos and videos you selected. Allow all of them for a full backup.", 15, R.color.ink_soft, top = 16)
@@ -556,12 +822,27 @@ class MainActivity : Activity() {
     private fun LinearLayout.settings() {
         text("Settings", 26, R.color.ink, bold = true, top = 8)
         group {
-            setting("Screenshots and WhatsApp folders", "Include them in photos and videos.", Flag.EXTRAS)
+            if (library.canReadMedia) {
+                linkRow("Choose folders", "Pick which folders to include for photos and for videos.") { openFolders() }
+                divider()
+            }
+            linkRow("Restore contacts", "Copy a contact backup from your PC to this phone.") { startRestore() }
             divider()
+            linkRow("Use a USB cable", "Connect the phone to the PC, then turn on USB tethering here. Keep Wi-Fi on, or the PC may use your mobile data.") { openTethering() }
+        }
+        group {
             setting("Only while charging", "Sync requests wait until the phone is plugged in.", Flag.CHARGING)
+            divider()
+            switchRow("Weekly reminder", "Get a notification when new files are waiting.", store.flag(Flag.REMINDER, false)) {
+                store.setFlag(Flag.REMINDER, it)
+                Reminder.set(this@MainActivity, it)
+                if (it && Build.VERSION.SDK_INT >= 33) ask(Manifest.permission.POST_NOTIFICATIONS)
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 divider()
-                setting("Offer to delete originals", "After a backup you can free up space. Android asks you to confirm first.", Flag.OFFER_DELETE)
+                setting("Offer to delete originals", "After each backup, Android asks whether to delete the copied files from this phone.", Flag.OFFER_DELETE)
+                divider()
+                linkRow("Free up space", "Delete originals that are already on your PC, including from earlier backups.") { freeUpSpace() }
             }
         }
         group {
@@ -585,7 +866,19 @@ class MainActivity : Activity() {
         text("Unpairing keeps every backup on the PC.", 14, R.color.ink_soft, top = 12)
     }
 
-    private fun LinearLayout.setting(title: String, hint: String, flag: String) {
+    private fun LinearLayout.linkRow(title: String, hint: String, click: () -> Unit) = addView(column(0) {
+        setPadding(0, dp(14), 0, dp(14))
+        text(title, 16, R.color.ink, bold = true)
+        text(hint, 14, R.color.ink_soft, top = 2)
+        foreground = ripple(null, 0)
+        isFocusable = true
+        setOnClickListener { click() }
+    })
+
+    private fun LinearLayout.setting(title: String, hint: String, flag: String) =
+        switchRow(title, hint, store.flag(flag, false)) { store.setFlag(flag, it) }
+
+    private fun LinearLayout.switchRow(title: String, hint: String, on: Boolean, change: (Boolean) -> Unit) {
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(14), 0, dp(14))
@@ -593,10 +886,7 @@ class MainActivity : Activity() {
                 text(title, 16, R.color.ink, bold = true)
                 text(hint, 14, R.color.ink_soft, top = 2)
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(12) })
-            withToggle(toggle(store.flag(flag, false), title) {
-                store.setFlag(flag, it)
-                if (flag == Flag.EXTRAS) recount()
-            })
+            withToggle(toggle(on, title, change))
         })
     }
 
@@ -720,7 +1010,7 @@ class MainActivity : Activity() {
             )
             cancel.show(p.phase.running)
             done.show(!p.phase.running)
-            val removable = if (p.phase == Phase.COMPLETED && Build.VERSION.SDK_INT >= 30 && store.flag(Flag.OFFER_DELETE, false)) p.copied.size.coerceAtMost(2000) else 0
+            val removable = if (p.phase == Phase.COMPLETED && Build.VERSION.SDK_INT >= 30 && store.flag(Flag.OFFER_DELETE, false)) p.copied.size else 0
             delete.show(removable > 0)
             if (removable > 0) (delete as Button).text = "Delete ${plural(removable, "original")} from phone"
         }

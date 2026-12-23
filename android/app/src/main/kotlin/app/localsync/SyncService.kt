@@ -22,6 +22,8 @@ import java.io.Closeable
 import java.io.FileInputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 enum class Phase(val title: String, val running: Boolean) {
     PREPARING("Preparing the request", true),
@@ -39,7 +41,7 @@ class Progress(val pcName: String) {
     @Volatile var phase = Phase.PREPARING
     @Volatile var prepared = 0
     @Volatile var categories: Array<Category> = emptyArray()
-    /** Files are sent in order, so everything before this position is finished. */
+    /** Finished files. A few are sent at once, but they start in order. */
     @Volatile var position = 0
     @Volatile var verified = 0
     @Volatile var bytesDone = 0L
@@ -50,6 +52,8 @@ class Progress(val pcName: String) {
     @Volatile var message = ""
     val failed = ArrayList<String>()
     val copied = ArrayList<Uri>()
+    /** The question about deleting originals opens by itself only once. */
+    var offered = false
 }
 
 private class Stopped(val phase: Phase, message: String = "") : Exception(message)
@@ -57,9 +61,16 @@ private class Unreadable : Exception()
 
 private class Outgoing(val fp: String, val category: Category, val name: String, val path: String, val size: Long, val capturedAt: Long, val media: Media?, val data: ByteArray?)
 
+/** One of the files that are sent at the same time, with its own reusable buffer. */
+private class Lane(size: Int) {
+    val buffer = ByteArray(size)
+    @Volatile var bytes = 0L
+}
+
 class SyncService : Service() {
     companion object {
         private const val CHUNK = 4 * 1024 * 1024
+        private const val PRIORITY = android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE
         private const val RETRY_MS = 120_000L
         private const val CHANNEL = "sync"
         private const val CANCEL = "cancel"
@@ -92,7 +103,15 @@ class SyncService : Service() {
 
     @Volatile
     private var stop: Phase? = null
-    private val buffer by lazy { ByteArray(CHUNK) }
+
+    /** One lane hit a problem, so the others end too. */
+    @Volatile
+    private var broken = false
+
+    @Volatile
+    private var threads: List<Thread> = emptyList()
+    private var lanes: List<Lane> = emptyList()
+    private var finishedBytes = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -120,12 +139,14 @@ class SyncService : Service() {
         if (stop != null) return
         stop = phase
         worker?.interrupt()
+        for (thread in threads) thread.interrupt()
         // Closing the socket ends a running upload. This may touch the network, so not on the main thread.
         Thread { if (::api.isInitialized) api.abort() }.start()
     }
 
     private fun check() {
         stop?.let { throw Stopped(it, if (it == Phase.INTERRUPTED) "Android stopped the copy. Finished files are safe." else "") }
+        if (broken) throw Stopped(Phase.INTERRUPTED)
     }
 
     private fun pause(ms: Long) {
@@ -137,7 +158,7 @@ class SyncService : Service() {
     }
 
     private fun run() {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE)
+        android.os.Process.setThreadPriority(PRIORITY)
         val p = checkNotNull(progress)
         store = Store.of(this)
         library = Library(this)
@@ -266,7 +287,10 @@ class SyncService : Service() {
         for (i in 0 until already.length()) {
             val receipt = already.getJSONObject(i)
             val item = byId[receipt.getString("id")] ?: continue
-            if (api.receiptIsValid(receipt, item.fp, null)) store.markSynced(item.fp, item.media == null)
+            if (api.receiptIsValid(receipt, item.fp, null)) {
+                store.markSynced(item.fp, item.media == null)
+                item.media?.let { synchronized(p.copied) { p.copied += it.uri } }
+            }
         }
         val missing = plan.getJSONArray("missing")
         val wanted = HashSet<String>().apply { for (i in 0 until missing.length()) add(missing.getString(i)) }
@@ -276,38 +300,80 @@ class SyncService : Service() {
         p.bytesTotal = queue.sumOf { it.size }
         p.phase = Phase.COPYING
 
-        var before = 0L
-        for ((index, item) in queue.withIndex()) {
-            check()
-            p.current = item.name
-            var receipt: JSONObject? = null
-            for (attempt in 0..1) {
-                try {
-                    receipt = upload(p, item, if (attempt == 0) resume.optLong(item.fp) else 0, before, index == queue.lastIndex)
-                    break
-                } catch (_: Unreadable) {
-                    break
-                } catch (e: ApiError) {
-                    if (e.code != "checksum") throw e
-                }
-            }
-            if (receipt != null) {
-                store.markSynced(item.fp, item.media == null)
-                p.verified++
-                item.media?.let { synchronized(p.copied) { p.copied += it.uri } }
-                before += item.size
-            } else {
-                p.failed += item.name
-                p.bytesTotal -= item.size
-            }
-            p.bytesDone = before
-            p.position = index + 1
-        }
+        // Older receivers do not name a number and take one file at a time.
+        copy(p, queue, resume, plan.optInt("lanes", 1).coerceIn(1, 4))
         p.phase = Phase.VERIFYING
         p.current = ""
         steady(p) { api.send("/sync/complete", JSONObject().put("sessionId", sessionId)) }
         val now = System.currentTimeMillis()
         for (category in items.map { it.category }.distinct()) store.setTime("last_${category.key}", now)
+    }
+
+    /** Sends several files at once. Returns when every lane has ended. */
+    private fun copy(p: Progress, queue: List<Outgoing>, resume: JSONObject, count: Int) {
+        val next = AtomicInteger()
+        val problem = AtomicReference<Throwable?>()
+        val largest = queue.maxOfOrNull { it.size } ?: return
+        lanes = List(minOf(count, queue.size)) { Lane(minOf(CHUNK.toLong(), largest).toInt()) }
+        threads = lanes.mapIndexed { number, lane ->
+            Thread({
+                android.os.Process.setThreadPriority(PRIORITY)
+                try {
+                    while (true) {
+                        check()
+                        val item = queue.getOrNull(next.getAndIncrement()) ?: break
+                        copyOne(p, item, resume.optLong(item.fp), lane)
+                    }
+                } catch (e: Throwable) {
+                    if (problem.compareAndSet(null, e)) {
+                        broken = true
+                        for (other in threads) if (other !== Thread.currentThread()) other.interrupt()
+                        api.abort()
+                    }
+                }
+            }, "copy-$number")
+        }
+        for (thread in threads) thread.start()
+        for (thread in threads) {
+            while (thread.isAlive) {
+                try {
+                    thread.join()
+                } catch (_: InterruptedException) {
+                    // Stopping interrupts the lanes as well, so they end soon.
+                }
+            }
+        }
+        threads = emptyList()
+        problem.get()?.let { throw it }
+    }
+
+    private fun copyOne(p: Progress, item: Outgoing, from: Long, lane: Lane) {
+        p.current = item.name
+        var receipt: JSONObject? = null
+        for (attempt in 0..1) {
+            try {
+                receipt = upload(p, item, if (attempt == 0) from else 0, lane)
+                break
+            } catch (_: Unreadable) {
+                break
+            } catch (e: ApiError) {
+                if (e.code != "checksum") throw e
+            }
+        }
+        if (receipt != null) store.markSynced(item.fp, item.media == null)
+        synchronized(p) {
+            lane.bytes = 0
+            if (receipt != null) {
+                p.verified++
+                finishedBytes += item.size
+                item.media?.let { synchronized(p.copied) { p.copied += it.uri } }
+            } else {
+                p.failed += item.name
+                p.bytesTotal -= item.size
+            }
+            p.position++
+            p.bytesDone = finishedBytes + lanes.sumOf { it.bytes }
+        }
     }
 
     /** Repeats a step while the connection is down. Refusals from the PC pass straight through. */
@@ -359,7 +425,8 @@ class SyncService : Service() {
         )
     }
 
-    private fun upload(p: Progress, item: Outgoing, from: Long, before: Long, last: Boolean): JSONObject = source(item).use { source ->
+    private fun upload(p: Progress, item: Outgoing, from: Long, lane: Lane): JSONObject = source(item).use { source ->
+        val buffer = lane.buffer
         val digest = MessageDigest.getInstance("SHA-256")
         var hashed = 0L
         var offset = from
@@ -401,7 +468,6 @@ class SyncService : Service() {
                 val length = minOf(CHUNK.toLong(), item.size - offset).toInt()
                 load(offset, length)
                 val final = offset + length == item.size
-                if (final && last) p.phase = Phase.VERIFYING
                 val headers = session + mapOf("X-Chunk-Offset" to "$offset", "X-Content-SHA256" to if (final) sha else "")
                 try {
                     api.authed { auth ->
@@ -412,7 +478,7 @@ class SyncService : Service() {
                                 val n = minOf(128 * 1024, length - sent)
                                 out.write(buffer, sent, n)
                                 sent += n
-                                p.bytesDone = before + offset + sent
+                                lane.bytes = offset + sent
                                 measure(p, n)
                             }
                         }
@@ -439,7 +505,8 @@ class SyncService : Service() {
     private var windowStart = 0L
     private var windowBytes = 0L
 
-    private fun measure(p: Progress, bytes: Int) {
+    private fun measure(p: Progress, bytes: Int) = synchronized(p) {
+        p.bytesDone = finishedBytes + lanes.sumOf { it.bytes }
         val now = SystemClock.elapsedRealtime()
         if (now - windowStart > 5000) {
             windowStart = now
