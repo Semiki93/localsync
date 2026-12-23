@@ -95,3 +95,7 @@ The receiver offers the finished APK on its download page. To sign it with your 
 ### Build the packages
 
 Build the Android app first, then run `npm run package`. The files appear in `release/`. The Windows installer can only be built on Windows.
+
+## License
+
+Copyright (C) 2026 Semiki93. LocalSync is licensed under the [GNU General Public License, version 3](LICENSE).
