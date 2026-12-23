@@ -1,7 +1,9 @@
 import '@fontsource-variable/geist'
+import './themes.css'
 import './styles.css'
 import { StrictMode, Suspense, lazy } from 'react'
 import { createRoot } from 'react-dom/client'
+import { watchAppearance } from './Appearance.tsx'
 
 const PhoneApp = lazy(() => import('./phone/PhoneApp.tsx'))
 const ConsoleApp = lazy(() => import('./console/ConsoleApp.tsx'))
@@ -12,6 +14,7 @@ const Setup = lazy(() => import('./Setup.tsx'))
 const onPc = location.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(location.hostname)
 const App = onPc ? ConsoleApp : location.protocol === 'https:' && location.pathname !== '/get' ? PhoneApp : Setup
 
+watchAppearance()
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <Suspense>

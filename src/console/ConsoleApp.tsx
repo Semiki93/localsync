@@ -8,6 +8,7 @@ import {
   CATEGORIES, SPACE_BUFFER, type Category, type ConsoleState, type FolderTemplate, type LedgerRow, type ManifestItem, type RestoreView, type Settings,
   type SyncView,
 } from '../../shared/protocol.ts'
+import { Appearance } from '../Appearance.tsx'
 import {
   CATEGORY, Dialog, Joint, Logo, Mosaic, Notice, Status, Switch, describeTotals, formatAgo, formatBytes, formatCount, formatLeft,
   formatTime, plural, useTab,
@@ -766,6 +767,8 @@ function SettingsView({ state }: { state: ConsoleState }) {
         </span>
       </div>
       {error && <Notice tone="bad">{error}</Notice>}
+
+      <Appearance />
 
       <section className="group">
         <h2>Storage</h2>

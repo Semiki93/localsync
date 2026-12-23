@@ -124,6 +124,13 @@ class Store private constructor(context: Context) : SQLiteOpenHelper(context, "l
         .putBoolean("foldersNew_${category.key}", includeNew)
         .apply()
 
+    var look: Look
+        get() = Look.entries.find { it.name == prefs.getString("look", null) } ?: Look.EVERGREEN
+        set(value) = prefs.edit().putString("look", value.name).apply()
+    var mode: Mode
+        get() = Mode.entries.find { it.name == prefs.getString("mode", null) } ?: Mode.SYSTEM
+        set(value) = prefs.edit().putString("mode", value.name).apply()
+
     fun flag(name: String, default: Boolean) = prefs.getBoolean(name, default)
     fun setFlag(name: String, value: Boolean) = prefs.edit().putBoolean(name, value).apply()
     fun time(name: String) = prefs.getLong(name, 0)

@@ -5,6 +5,7 @@ import {
   CATEGORY, Dialog, Joint, Logo, Mosaic, Notice, Status, Switch, describeTotals, formatAgo, formatBytes, formatCount, formatLeft,
   formatTime, platformName, plural, useTab, type JointState,
 } from '../ui.tsx'
+import { Appearance } from '../Appearance.tsx'
 import { ApiError, authed, authedPost, forgetPc, loadTrust, startPairing } from './api.ts'
 import {
   EXTRA_FOLDER, askAccess, canPickFolders, cardsToItems, hasAccess, loadSources, pickFolder, saveSources, scan, toItem,
@@ -681,6 +682,8 @@ function PhoneSettings({ prefs, savePrefs, sources, removeSource, chargingKnown,
           onChange={(charging) => savePrefs({ ...prefs, charging })}
         />
       </section>
+
+      <Appearance />
 
       <section className="group">
         <h2>Folders</h2>

@@ -1,8 +1,10 @@
 // Builds the Windows installer and the Linux packages into release/. Run with "npm run package".
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 
 const root = join(import.meta.dirname, '..')
@@ -48,7 +50,9 @@ function serverModules() {
       if (lock[path]) {
         if (found.has(path)) return
         found.add(path)
-        for (const next of Object.keys(lock[path].dependencies ?? {})) visit(next, path)
+        const { dependencies, peerDependencies = {}, peerDependenciesMeta = {} } = lock[path]
+        const peers = Object.keys(peerDependencies).filter((peer) => !peerDependenciesMeta[peer]?.optional)
+        for (const next of [...Object.keys(dependencies ?? {}), ...peers]) visit(next, path)
         return
       }
       if (!at) throw new Error(`${name} is not in package-lock.json`)
@@ -66,6 +70,17 @@ function copyApp(target) {
   for (const path of ['package.json', 'server', 'shared', 'dist', APK, ...serverModules()]) {
     // Nested packages are listed on their own.
     cpSync(join(root, path), join(target, path), { recursive: true, filter: (f) => !relative(join(root, path), f).includes('node_modules') })
+  }
+}
+
+/** Loads the packaged receiver outside the project, where it cannot borrow the project's own node_modules. */
+function checkApp() {
+  const copy = mkdtempSync(join(tmpdir(), 'localsync-check-'))
+  try {
+    copyApp(copy)
+    run(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(copy, 'server', 'app.ts')).href)})`])
+  } finally {
+    rmSync(copy, { recursive: true, force: true })
   }
 }
 
@@ -199,6 +214,7 @@ Description: Private phone-to-PC backup over your own network
 for (const [path, hint] of [['dist/index.html', 'npm run build'], [APK, './gradlew assembleRelease in the android folder']]) {
   if (!existsSync(join(root, path))) throw new Error(`${path} is missing. Run ${hint} first.`)
 }
+checkApp()
 rmSync(out, { recursive: true, force: true })
 mkdirSync(stage, { recursive: true })
 const list = await (await fetch(`${nodeUrl}/SHASUMS256.txt`)).text()

@@ -42,6 +42,8 @@ class JointView(context: Context) : View(context) {
     private var tilt = 0f
     private var reach = 0f
     private val screen = context.getColor(R.color.shell)
+    private val phoneColor = context.getColor(R.color.mint)
+    private val pcColor = context.getColor(R.color.gold)
 
     var shape = Shape.APART
         set(value) {
@@ -99,7 +101,7 @@ class JointView(context: Context) : View(context) {
         if (visible) animator?.resume() else animator?.pause()
     }
 
-    override fun onMeasure(width: Int, height: Int) = setMeasuredDimension(resolveSize(context.dp(176), width), context.dp(94))
+    override fun onMeasure(width: Int, height: Int) = setMeasuredDimension(resolveSize(context.dp(176), width), resolveSize(context.dp(94), height))
 
     override fun onDraw(canvas: Canvas) {
         val scale = height / 64f
@@ -109,7 +111,7 @@ class JointView(context: Context) : View(context) {
         canvas.save()
         canvas.translate(-gap + reach * 14, 0f)
         canvas.rotate(-tilt, 38f, 32f)
-        paint.color = context.getColor(R.color.mint)
+        paint.color = phoneColor
         canvas.drawPath(phone, paint)
         paint.color = screen
         canvas.drawRoundRect(30f, 17f, 43f, 47f, 3f, 3f, paint)
@@ -118,7 +120,7 @@ class JointView(context: Context) : View(context) {
         canvas.save()
         canvas.translate(gap, 0f)
         canvas.rotate(tilt, 78f, 32f)
-        paint.color = context.getColor(R.color.gold)
+        paint.color = pcColor
         canvas.drawPath(pc, paint)
         paint.color = screen
         canvas.drawRoundRect(73f, 19f, 91f, 32f, 2.5f, 2.5f, paint)

@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Written by scripts/themes.ts. Change shared/themes.ts instead. -->
+<resources>
+    <attr name="tone_ground" format="color" />
+    <attr name="tone_surface" format="color" />
+    <attr name="tone_sunken" format="color" />
+    <attr name="tone_line" format="color" />
+    <attr name="tone_control" format="color" />
+    <attr name="tone_ink" format="color" />
+    <attr name="tone_ink_soft" format="color" />
+    <attr name="tone_primary" format="color" />
+    <attr name="tone_on_primary" format="color" />
+    <attr name="tone_shell" format="color" />
+    <attr name="tone_shell_off" format="color" />
+    <attr name="tone_on_shell" format="color" />
+    <attr name="tone_on_shell_soft" format="color" />
+    <attr name="tone_mint" format="color" />
+    <attr name="tone_gold" format="color" />
+    <style name="App.Evergreen" parent="App.Base">
+        <item name="tone_ground">@color/evergreen_ground</item>
+        <item name="tone_surface">@color/evergreen_surface</item>
+        <item name="tone_sunken">@color/evergreen_sunken</item>
+        <item name="tone_line">@color/evergreen_line</item>
+        <item name="tone_control">@color/evergreen_control</item>
+        <item name="tone_ink">@color/evergreen_ink</item>
+        <item name="tone_ink_soft">@color/evergreen_ink_soft</item>
+        <item name="tone_primary">@color/evergreen_primary</item>
+        <item name="tone_on_primary">@color/evergreen_on_primary</item>
+        <item name="tone_shell">@color/evergreen_shell</item>
+        <item name="tone_shell_off">@color/evergreen_shell_off</item>
+        <item name="tone_on_shell">@color/evergreen_on_shell</item>
+        <item name="tone_on_shell_soft">@color/evergreen_on_shell_soft</item>
+        <item name="tone_mint">@color/evergreen_mint</item>
+        <item name="tone_gold">@color/evergreen_gold</item>
+    </style>
+    <style name="App.Ocean" parent="App.Base">
+        <item name="tone_ground">@color/ocean_ground</item>
+        <item name="tone_surface">@color/ocean_surface</item>
+        <item name="tone_sunken">@color/ocean_sunken</item>
+        <item name="tone_line">@color/ocean_line</item>
+        <item name="tone_control">@color/ocean_control</item>
+        <item name="tone_ink">@color/ocean_ink</item>
+        <item name="tone_ink_soft">@color/ocean_ink_soft</item>
+        <item name="tone_primary">@color/ocean_primary</item>
+        <item name="tone_on_primary">@color/ocean_on_primary</item>
+        <item name="tone_shell">@color/ocean_shell</item>
+        <item name="tone_shell_off">@color/ocean_shell_off</item>
+        <item name="tone_on_shell">@color/ocean_on_shell</item>
+        <item name="tone_on_shell_soft">@color/ocean_on_shell_soft</item>
+        <item name="tone_mint">@color/ocean_mint</item>
+        <item name="tone_gold">@color/ocean_gold</item>
+    </style>
+    <style name="App.Violet" parent="App.Base">
+        <item name="tone_ground">@color/violet_ground</item>
+        <item name="tone_surface">@color/violet_surface</item>
+        <item name="tone_sunken">@color/violet_sunken</item>
+        <item name="tone_line">@color/violet_line</item>
+        <item name="tone_control">@color/violet_control</item>
+        <item name="tone_ink">@color/violet_ink</item>
+        <item name="tone_ink_soft">@color/violet_ink_soft</item>
+        <item name="tone_primary">@color/violet_primary</item>
+        <item name="tone_on_primary">@color/violet_on_primary</item>
+        <item name="tone_shell">@color/violet_shell</item>
+        <item name="tone_shell_off">@color/violet_shell_off</item>
+        <item name="tone_on_shell">@color/violet_on_shell</item>
+        <item name="tone_on_shell_soft">@color/violet_on_shell_soft</item>
+        <item name="tone_mint">@color/violet_mint</item>
+        <item name="tone_gold">@color/violet_gold</item>
+    </style>
+    <style name="App.Rose" parent="App.Base">
+        <item name="tone_ground">@color/rose_ground</item>
+        <item name="tone_surface">@color/rose_surface</item>
+        <item name="tone_sunken">@color/rose_sunken</item>
+        <item name="tone_line">@color/rose_line</item>
+        <item name="tone_control">@color/rose_control</item>
+        <item name="tone_ink">@color/rose_ink</item>
+        <item name="tone_ink_soft">@color/rose_ink_soft</item>
+        <item name="tone_primary">@color/rose_primary</item>
+        <item name="tone_on_primary">@color/rose_on_primary</item>
+        <item name="tone_shell">@color/rose_shell</item>
+        <item name="tone_shell_off">@color/rose_shell_off</item>
+        <item name="tone_on_shell">@color/rose_on_shell</item>
+        <item name="tone_on_shell_soft">@color/rose_on_shell_soft</item>
+        <item name="tone_mint">@color/rose_mint</item>
+        <item name="tone_gold">@color/rose_gold</item>
+    </style>
+    <style name="App.Ember" parent="App.Base">
+        <item name="tone_ground">@color/ember_ground</item>
+        <item name="tone_surface">@color/ember_surface</item>
+        <item name="tone_sunken">@color/ember_sunken</item>
+        <item name="tone_line">@color/ember_line</item>
+        <item name="tone_control">@color/ember_control</item>
+        <item name="tone_ink">@color/ember_ink</item>
+        <item name="tone_ink_soft">@color/ember_ink_soft</item>
+        <item name="tone_primary">@color/ember_primary</item>
+        <item name="tone_on_primary">@color/ember_on_primary</item>
+        <item name="tone_shell">@color/ember_shell</item>
+        <item name="tone_shell_off">@color/ember_shell_off</item>
+        <item name="tone_on_shell">@color/ember_on_shell</item>
+        <item name="tone_on_shell_soft">@color/ember_on_shell_soft</item>
+        <item name="tone_mint">@color/ember_mint</item>
+        <item name="tone_gold">@color/ember_gold</item>
+    </style>
+    <style name="App.Graphite" parent="App.Base">
+        <item name="tone_ground">@color/graphite_ground</item>
+        <item name="tone_surface">@color/graphite_surface</item>
+        <item name="tone_sunken">@color/graphite_sunken</item>
+        <item name="tone_line">@color/graphite_line</item>
+        <item name="tone_control">@color/graphite_control</item>
+        <item name="tone_ink">@color/graphite_ink</item>
+        <item name="tone_ink_soft">@color/graphite_ink_soft</item>
+        <item name="tone_primary">@color/graphite_primary</item>
+        <item name="tone_on_primary">@color/graphite_on_primary</item>
+        <item name="tone_shell">@color/graphite_shell</item>
+        <item name="tone_shell_off">@color/graphite_shell_off</item>
+        <item name="tone_on_shell">@color/graphite_on_shell</item>
+        <item name="tone_on_shell_soft">@color/graphite_on_shell_soft</item>
+        <item name="tone_mint">@color/graphite_mint</item>
+        <item name="tone_gold">@color/graphite_gold</item>
+    </style>
+</resources>

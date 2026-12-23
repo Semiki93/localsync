@@ -12,9 +12,9 @@ function serviceWorker(): Plugin {
       const files = Object.keys(bundle)
         .filter((f) => /\.(js|css)$/.test(f) || /geist-latin-wght-normal.*\.woff2$/.test(f))
         .map((f) => `/${f}`)
-      const shell = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', ...files]
+      const shell = ['/', '/theme.js', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', ...files]
       const source = readFileSync('src/sw.js', 'utf8')
-      const version = createHash('sha256').update(shell.join() + source + readFileSync('index.html')).digest('hex').slice(0, 12)
+      const version = createHash('sha256').update(shell.join() + source + readFileSync('index.html') + readFileSync('public/theme.js')).digest('hex').slice(0, 12)
       this.emitFile({
         type: 'asset',
         fileName: 'sw.js',

@@ -40,6 +40,8 @@ On Windows, the console tells you when the firewall blocks phones. Choose **Allo
 
 **Restore contacts.** Pair the new phone with the same PC and open **Settings > Restore contacts** in the app. Then pick a backup on the PC. Matching contacts are not added twice.
 
+**Themes.** Pick one of six colour themes, and light or dark, under **Settings** on the PC and on the phone. Each device keeps its own choice.
+
 **USB cable.** Connect the phone, open **Settings > Use a USB cable** in the app and turn on USB tethering. Go back to LocalSync after about 15 seconds. Keep Wi-Fi on, because the PC can also use the phone's internet connection.
 
 **Free up space.** The app can delete originals after the PC confirms that it has them. Android always asks first. Deleting is permanent on the phone, so keep a second copy of anything important.

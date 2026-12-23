@@ -1,0 +1,123 @@
+/* Written by scripts/themes.ts. Change shared/themes.ts instead. */
+:root {
+  --good: light-dark(#0b6655, #6fe0c0);
+  --warn: light-dark(#8a5300, #ffc977);
+  --bad: light-dark(#b3203f, #ff9bad);
+  --photo: light-dark(#c27800, #ffc14d);
+  --video: light-dark(#d8456b, #ff7d9b);
+  --contact: light-dark(#2f74e0, #7db2ff);
+}
+:root, [data-theme='evergreen'] {
+  --ground: light-dark(#f1f5f3, #0d1614);
+  --surface: light-dark(#ffffff, #15211e);
+  --sunken: light-dark(#e5ece9, #1d2c28);
+  --line: light-dark(#d3deda, #2b3d38);
+  --control: light-dark(#7d918b, #67807a);
+  --ink: light-dark(#10211d, #e9f2ef);
+  --ink-soft: light-dark(#4b605a, #a3b8b1);
+  --primary: light-dark(#0b6655, #6fe0c0);
+  --primary-press: light-dark(#084f42, #92ebd1);
+  --on-primary: light-dark(#ffffff, #06251e);
+  --shell: light-dark(#0b4f45, #0a3a33);
+  --shell-raised: light-dark(#17645a, #14504a);
+  --shell-off: light-dark(#3b4a46, #27332f);
+  --on-shell: #f0faf7;
+  --on-shell-soft: #b9dbd2;
+  --mint: #6fe0c0;
+  --gold: #ffc14d;
+}
+[data-theme='ocean'] {
+  --ground: light-dark(#f1f4f8, #0f141b);
+  --surface: light-dark(#ffffff, #171f28);
+  --sunken: light-dark(#e6ebf1, #202935);
+  --line: light-dark(#d4dce6, #2e3a48);
+  --control: light-dark(#808d9e, #6c7b90);
+  --ink: light-dark(#141e2b, #eaf0f8);
+  --ink-soft: light-dark(#4f5c6d, #a6b4c6);
+  --primary: light-dark(#0f56a3, #a3cbff);
+  --primary-press: light-dark(#0b427f, #bcd9fe);
+  --on-primary: light-dark(#ffffff, #0f2035);
+  --shell: light-dark(#10437d, #0d315c);
+  --shell-raised: light-dark(#1d579a, #19467b);
+  --shell-off: light-dark(#3e4753, #29313b);
+  --on-shell: #f3f8ff;
+  --on-shell-soft: #bfd4f1;
+  --mint: #a3cbff;
+  --gold: #ffc14d;
+}
+[data-theme='violet'] {
+  --ground: light-dark(#f4f3f8, #14121b);
+  --surface: light-dark(#ffffff, #1f1c27);
+  --sunken: light-dark(#eae9f0, #292634);
+  --line: light-dark(#dbd9e5, #3a3647);
+  --control: light-dark(#8d899c, #7b768e);
+  --ink: light-dark(#1e1a2a, #f0eef7);
+  --ink-soft: light-dark(#5c576c, #b3afc4);
+  --primary: light-dark(#6239ab, #ccbcff);
+  --primary-press: light-dark(#4b2b86, #d9cefe);
+  --on-primary: light-dark(#ffffff, #211a33);
+  --shell: light-dark(#4b2e84, #372261);
+  --shell-raised: light-dark(#5f3ea2, #4c3281);
+  --shell-off: light-dark(#474452, #312e3a);
+  --on-shell: #f8f6ff;
+  --on-shell-soft: #d4cdee;
+  --mint: #ccbcff;
+  --gold: #ffc14d;
+}
+[data-theme='rose'] {
+  --ground: light-dark(#f7f2f4, #1a1114);
+  --surface: light-dark(#ffffff, #261a1f);
+  --sunken: light-dark(#f0e8ea, #322429);
+  --line: light-dark(#e3d7db, #443339);
+  --control: light-dark(#9a858d, #8b727b);
+  --ink: light-dark(#27181e, #f6edf0);
+  --ink-soft: light-dark(#69545c, #c2acb3);
+  --primary: light-dark(#95235c, #feabcb);
+  --primary-press: light-dark(#741a47, #ffc3d9);
+  --on-primary: light-dark(#ffffff, #2f1620);
+  --shell: light-dark(#731e47, #551734);
+  --shell-raised: light-dark(#8e2c5b, #722549);
+  --shell-off: light-dark(#514147, #382c30);
+  --on-shell: #fff4f8;
+  --on-shell-soft: #eac8d4;
+  --mint: #feabcb;
+  --gold: #ffc14d;
+}
+[data-theme='ember'] {
+  --ground: light-dark(#f7f3f1, #19120f);
+  --surface: light-dark(#ffffff, #261c17);
+  --sunken: light-dark(#efe8e6, #322520);
+  --line: light-dark(#e3d9d4, #44352e);
+  --control: light-dark(#998880, #8a756b);
+  --ink: light-dark(#271a14, #f6eeea);
+  --ink-soft: light-dark(#68564e, #c1aea6);
+  --primary: light-dark(#8a3e16, #feb492);
+  --primary-press: light-dark(#6b2f10, #fec9b1);
+  --on-primary: light-dark(#ffffff, #2e190f);
+  --shell: light-dark(#6a3114, #4f240f);
+  --shell-raised: light-dark(#844120, #6a351b);
+  --shell-off: light-dark(#50433d, #382d29);
+  --on-shell: #fef5f1;
+  --on-shell-soft: #e9cbbe;
+  --mint: #feb492;
+  --gold: #8ccbff;
+}
+[data-theme='graphite'] {
+  --ground: light-dark(#f4f4f4, #000000);
+  --surface: light-dark(#ffffff, #141414);
+  --sunken: light-dark(#e9e9e9, #202020);
+  --line: light-dark(#dbdbdb, #393939);
+  --control: light-dark(#8c8c8c, #7a7a7a);
+  --ink: light-dark(#1d1d1d, #efefef);
+  --ink-soft: light-dark(#5b5b5b, #b2b2b2);
+  --primary: light-dark(#2b2b2b, #ededed);
+  --primary-press: light-dark(#111111, #ffffff);
+  --on-primary: light-dark(#ffffff, #161616);
+  --shell: light-dark(#262626, #1f1f1f);
+  --shell-raised: light-dark(#404040, #363636);
+  --shell-off: light-dark(#464646, #303030);
+  --on-shell: #f7f7f7;
+  --on-shell-soft: #d2d2d2;
+  --mint: #c8c8c8;
+  --gold: #ffc14d;
+}

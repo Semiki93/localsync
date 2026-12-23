@@ -3,6 +3,8 @@ package app.localsync
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.UiModeManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -24,6 +26,7 @@ import android.text.InputType
 import android.text.TextUtils
 import android.text.format.DateUtils
 import android.text.format.Formatter
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -89,9 +92,28 @@ class MainActivity : Activity() {
     private var restoreText = ""
     private var updateRestore: (() -> Unit)? = null
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        // From Android 12 on, the system keeps the choice and applies it itself.
+        val mode = Store.of(base).mode
+        if (Build.VERSION.SDK_INT < 31 && mode != Mode.SYSTEM) {
+            applyOverrideConfiguration(Configuration().apply {
+                fontScale = 0f
+                uiMode = mode.night
+            })
+        }
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        state.putString("tab", tab.name)
+    }
+
     override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
         store = Store.of(this)
+        setTheme(store.look.style)
+        super.onCreate(state)
+        state?.getString("tab")?.let { tab = Tab.valueOf(it) }
         library = Library(this)
         root = FrameLayout(this)
         root.setBackgroundColor(getColor(R.color.ground))
@@ -809,7 +831,7 @@ class MainActivity : Activity() {
                     text("$when_ · ${h.pc}" + if (h.failed > 0) " · ${h.failed} failed" else "", 14, R.color.ink_soft)
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 val color = when (h.status) {
-                    "COMPLETED" -> R.color.primary
+                    "COMPLETED" -> R.color.good
                     "DECLINED" -> R.color.bad
                     "INTERRUPTED" -> R.color.warn
                     else -> R.color.ink_soft
@@ -819,8 +841,80 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun choose(mode: Mode) {
+        store.mode = mode
+        if (Build.VERSION.SDK_INT >= 31) {
+            getSystemService(UiModeManager::class.java).setApplicationNightMode(mode.manager)
+            render()
+        } else recreate()
+    }
+
+    /** Screen readers announce these as one choice out of several. */
+    private fun View.asChoice(chosen: Boolean) {
+        accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = "android.widget.RadioButton"
+                info.isCheckable = true
+                @Suppress("DEPRECATION")
+                info.isChecked = chosen
+            }
+        }
+    }
+
+    private fun swatch(look: Look): View {
+        val chosen = store.look == look
+        val themed = ContextThemeWrapper(this, look.style)
+        return column(6) {
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable().apply {
+                setColor(themed.getColor(R.color.ground))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(if (chosen) 3 else 1), themed.getColor(if (chosen) R.color.primary else R.color.line))
+            }
+            foreground = ripple(null, 16)
+            isFocusable = true
+            contentDescription = look.label
+            asChoice(chosen)
+            setOnClickListener {
+                if (chosen) return@setOnClickListener
+                store.look = look
+                recreate()
+            }
+            addView(FrameLayout(context).apply {
+                background = rounded(themed.getColor(R.color.shell), 11)
+                addView(JointView(themed).apply { shape = JointView.Shape.JOINED }, FrameLayout.LayoutParams(dp(72), dp(36), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(54)))
+            text(look.label, 14, R.color.ink, bold = chosen, top = 6).apply {
+                gravity = Gravity.CENTER
+                setTextColor(themed.getColor(R.color.ink))
+            }
+        }
+    }
+
+    private fun LinearLayout.appearance() = group {
+        text("Appearance", 17, R.color.ink, bold = true, top = 14)
+        fun row(top: Int, views: List<View>) = addView(LinearLayout(context).apply {
+            for ((i, view) in views.withIndex()) {
+                addView(view, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = dp(8) })
+            }
+        }, spaced(top))
+        row(10, Mode.entries.map { mode ->
+            val chosen = store.mode == mode
+            makeButton(mode.label, chosen) { if (!chosen) choose(mode) }.apply {
+                minimumHeight = dp(48)
+                (this as Button).minHeight = dp(48)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                asChoice(chosen)
+            }
+        })
+        for (looks in Look.entries.chunked(3)) row(8, looks.map(::swatch))
+        addView(Space(context), LinearLayout.LayoutParams(0, dp(16)))
+    }
+
     private fun LinearLayout.settings() {
         text("Settings", 26, R.color.ink, bold = true, top = 8)
+        appearance()
         group {
             if (library.canReadMedia) {
                 linkRow("Choose folders", "Pick which folders to include for photos and for videos.") { openFolders() }

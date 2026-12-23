@@ -8,6 +8,17 @@ Version 1.3.0 is the first public release. Versions 1.0 to 1.2 were development 
 
 Nothing yet.
 
+## 1.4.0 - 2026-12-23
+
+### Added
+
+- Six colour themes: Evergreen, Ocean, Violet, Rose, Ember and Graphite. They work in the console, the web version and the Android app.
+- Choose light, dark or the system setting. Each device keeps its own choice.
+
+### Fixed
+
+- The installed app did not start, because the packages left out a library it needs. This affects every PC package of 1.3.0.
+
 ## 1.3.0 - 2026-12-23
 
 ### Added
