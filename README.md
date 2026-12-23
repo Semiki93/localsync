@@ -12,7 +12,7 @@ LocalSync has two parts: a small receiver on the PC, which you control in the br
 
 ## Install
 
-These packages bring their own Node.js. You can build them yourself, see [Build the packages](#build-the-packages).
+Download a package from the [latest release](https://github.com/Semiki93/localsync/releases/latest). It brings its own Node.js and the Android app. You can also [build the packages](#build-the-packages) yourself.
 
 | File | For |
 | --- | --- |
