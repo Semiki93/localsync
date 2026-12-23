@@ -6,7 +6,9 @@ Version 1.3.0 is the first public release. Versions 1.0 to 1.2 were development 
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- The license is now MIT instead of GPL-3.0.
 
 ## 1.4.0 - 2026-12-23
 

@@ -104,4 +104,4 @@ See the [changelog](CHANGELOG.md) for what changed in each version.
 
 ## License
 
-Copyright (C) 2026 Semiki93. LocalSync is licensed under the [GNU General Public License, version 3](LICENSE).
+Copyright (c) 2026 Semiki93. LocalSync is available under the [MIT License](LICENSE).

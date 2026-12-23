@@ -1,7 +1,7 @@
 {
   "name": "localsync",
   "version": "1.4.0",
-  "license": "GPL-3.0-only",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
