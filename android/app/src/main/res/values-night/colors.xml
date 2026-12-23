@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="light">false</bool>
+    <color name="ground">#0D1614</color>
+    <color name="surface">#15211E</color>
+    <color name="sunken">#1D2C28</color>
+    <color name="line">#2B3D38</color>
+    <color name="control">#67807A</color>
+    <color name="ink">#E9F2EF</color>
+    <color name="ink_soft">#A3B8B1</color>
+    <color name="primary">#6FE0C0</color>
+    <color name="on_primary">#06251E</color>
+    <color name="shell">#0A3A33</color>
+    <color name="shell_off">#27332F</color>
+    <color name="photo">#FFC14D</color>
+    <color name="video">#FF7D9B</color>
+    <color name="contact">#7DB2FF</color>
+    <color name="warn">#FFC977</color>
+    <color name="bad">#FF9BAD</color>
+</resources>
