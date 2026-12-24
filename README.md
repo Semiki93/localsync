@@ -50,6 +50,28 @@ On Windows, the console tells you when the firewall blocks phones. Choose **Allo
 
 Backups go to `LocalSync` in your home folder unless you change it. Settings, keys and the list of copied files are in `%LOCALAPPDATA%\LocalSync` or `~/.local/share/localsync`. Uninstalling keeps both. If you added the Windows Firewall rule, remove "LocalSync" from the inbound rules yourself.
 
+## Get faster speeds
+
+The slowest part of the connection sets the speed: the phone, the router or the PC.
+
+| Connection | Typical link speed | Expect about |
+| --- | --- | --- |
+| Wi-Fi 4 (802.11n), 2.4 GHz | 72-144 Mbps | 5-12 MB/s |
+| Wi-Fi 5 (802.11ac), 5 GHz, one antenna | 433 Mbps | 25-35 MB/s |
+| Wi-Fi 5 (802.11ac), 5 GHz, two antennas | 867 Mbps | 50-70 MB/s |
+| Wi-Fi 6 (802.11ax), 5 GHz | 1200 Mbps | 70-100 MB/s |
+| Wi-Fi 6 or 6E, 160 MHz channel | 2400 Mbps | 130-200 MB/s |
+| Wi-Fi 7 (802.11be), 6 GHz, 320 MHz channel | 5760 Mbps | 200 MB/s or more |
+| USB-C cable, USB 2.0 phone | 480 Mbps | **32-40 MB/s (tested)** |
+| USB-C cable, USB 3 phone | 5000 Mbps | 100 MB/s or more |
+
+Only the USB 2.0 speed was measured with LocalSync, using large videos on a TECNO POVA 5 Pro 5G. The others are estimates for a strong signal in the same room. At high speeds, the storage or processor of the phone or PC can be the limit instead.
+
+- **Use 5 GHz or 6 GHz** on both the phone and the PC. Many routers give it a separate network name.
+- **Connect the PC to the router with a network cable.** When both devices use the same Wi-Fi band, every file goes through the air twice, which can halve the speed. A gigabit cable allows up to about 110 MB/s.
+- **Stay close to the router.** 5 GHz and 6 GHz lose speed quickly through walls.
+- **Use a USB cable when the Wi-Fi is slow.** USB-C is only the shape of the plug: many phones with it still use USB 2.0. For USB 3, the phone, the cable and the port on the PC must all support it.
+- **Many small files take longer** than a few large ones of the same total size.
 ## Security
 
 - The receiver only listens on private network addresses and only answers devices on the same network.
