@@ -1,28 +1,22 @@
 import {
-  Bell, Check, ChevronLeft, ChevronRight, Copy, Download, Folder, FolderOpen, LayoutDashboard, ListChecks, QrCode, Search,
+  Bell, Check, ChevronLeft, ChevronRight, Copy, Download, Folder, FolderOpen, Images, LayoutDashboard, ListChecks, QrCode, Search,
   Settings as Cog, ShieldCheck, Smartphone, TriangleAlert,
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useEffect, useRef, useState } from 'react'
 import {
-  CATEGORIES, SPACE_BUFFER, type Category, type ConsoleState, type FolderTemplate, type LedgerRow, type ManifestItem, type RestoreView, type Settings,
-  type SyncView,
+  CATEGORIES, SPACE_BUFFER, type ConsoleState, type FolderTemplate, type LedgerRow, type ManifestItem, type Settings, type SyncView,
 } from '../../shared/protocol.ts'
 import { Appearance } from '../Appearance.tsx'
 import {
   CATEGORY, Dialog, Joint, Logo, Mosaic, Notice, Status, Switch, describeTotals, formatAgo, formatBytes, formatCount, formatLeft,
-  formatTime, plural, useTab,
+  formatTime, plural, shownCategories, useTab,
 } from '../ui.tsx'
-
-async function admin<T = unknown>(path: string, method = 'POST', body?: unknown): Promise<T> {
-  const response = await fetch(`/admin${path}`, {
-    method,
-    ...(body !== undefined && { body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }),
-  })
-  const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(result.message ?? 'LocalSync did not answer. Check that it is still running.')
-  return result
-}
+import { FolderPicker, admin, useAction } from './common.tsx'
+import { RestoreRequest } from './ContactRestore.tsx'
+import { Gallery } from './Gallery.tsx'
+import { MediaRestoreProgress, MediaRestoreRequest } from './MediaRestore.tsx'
+import { CheckFiles, CheckResult, DriveNotice, MirrorLine, SecondCopy } from './Storage.tsx'
 
 function useConsoleState() {
   const [state, setState] = useState<ConsoleState | null>(null)
@@ -50,6 +44,9 @@ function useAlerts(state: ConsoleState | null) {
         .filter((s) => s.status === 'waiting')
         .map((s) => ({ id: s.id, title: `${s.deviceName} wants to back up`, body: `${describeTotals(s.totals)}, ${formatBytes(s.bytesNeeded)}` })),
       ...state.restores.map((r) => ({ id: r.id, title: `${r.deviceName} wants to restore contacts`, body: 'Choose a backup to send' })),
+      ...state.mediaRestores
+        .filter((r) => r.status === 'waiting')
+        .map((r) => ({ id: r.id, title: `${r.deviceName} wants to restore files`, body: 'Choose what to send' })),
     ]
     document.title = open.length ? `(${open.length}) LocalSync` : 'LocalSync'
     if (open.length) (navigator as any).setAppBadge?.(open.length).catch(() => {})
@@ -57,7 +54,8 @@ function useAlerts(state: ConsoleState | null) {
     for (const alert of open) {
       if (known.current.has(alert.id)) continue
       known.current.add(alert.id)
-      if (window.Notification?.permission !== 'granted' || document.hasFocus()) continue
+      // The tray icon already told the user.
+      if (state.tray || window.Notification?.permission !== 'granted' || document.hasFocus()) continue
       navigator.serviceWorker?.ready.then((r) =>
         r.showNotification(alert.title, { body: alert.body, tag: alert.id, icon: '/icon-192.png', requireInteraction: true }),
       )
@@ -65,9 +63,10 @@ function useAlerts(state: ConsoleState | null) {
   }, [state])
 }
 
-const TABS = ['overview', 'activity', 'devices', 'settings'] as const
+const TABS = ['overview', 'gallery', 'activity', 'devices', 'settings'] as const
 const NAV = [
   ['overview', 'Overview', LayoutDashboard],
+  ['gallery', 'Gallery', Images],
   ['activity', 'Activity', ListChecks],
   ['devices', 'Devices', Smartphone],
   ['settings', 'Settings', Cog],
@@ -83,6 +82,9 @@ export default function ConsoleApp() {
 
   // Finished syncs stay visible for a moment, but only where they do not get in the way.
   const live = (state?.syncs ?? []).filter((s) => tab === 'overview' || ['waiting', 'accepted', 'transferring'].includes(s.status))
+  const liveRestores = (state?.mediaRestores ?? []).filter((r) => tab === 'overview' || r.status === 'waiting' || r.status === 'copying')
+  const waiting = state ? state.pairing.length + state.restores.length + [...live, ...liveRestores].filter((r) => r.status === 'waiting').length : 0
+  const busy = !!state && live.length + liveRestores.length + state.pairing.length + state.restores.length > 0
   return (
     <div className="console">
       <aside className="rail">
@@ -110,17 +112,21 @@ export default function ConsoleApp() {
         {!connected && <Notice tone="bad">LocalSync has stopped on this PC. Start it again to receive backups.</Notice>}
         {state ? (
           <>
+            <DriveNotice state={state} />
             {state.pairing.map((p) => (
               <PairRequest key={p.id} request={p} />
             ))}
             {state.restores.map((r) => (
               <RestoreRequest key={r.id} request={r} />
             ))}
+            {liveRestores.map((r) => (r.status === 'waiting' ? <MediaRestoreRequest key={r.id} request={r} /> : <MediaRestoreProgress key={r.id} restore={r} />))}
             {live.map((s) => (s.status === 'waiting' ? <SyncRequest key={s.id} sync={s} /> : <SyncProgress key={s.id} sync={s} />))}
-            {tab === 'overview' && <Overview state={state} busy={live.length + state.pairing.length + state.restores.length > 0} />}
+            {tab === 'overview' && <Overview state={state} busy={busy || !state.drive.ready} />}
+            {tab === 'gallery' && <Gallery state={state} />}
             {tab === 'activity' && <Activity state={state} />}
             {tab === 'devices' && <DevicesView state={state} />}
             {tab === 'settings' && <SettingsView state={state} />}
+            <RequestAbove count={waiting} />
           </>
         ) : (
           connected && <div className="skeleton" aria-busy="true" aria-label="Loading" />
@@ -130,21 +136,21 @@ export default function ConsoleApp() {
   )
 }
 
-function useAction() {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const act = async (work: () => Promise<unknown>) => {
-    setBusy(true)
-    setError('')
-    try {
-      await work()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'That did not work. Try again.')
-    } finally {
-      setBusy(false)
-    }
-  }
-  return { busy, error, act }
+/** Requests appear at the top of the page, which can be far away in the gallery. */
+function RequestAbove({ count }: { count: number }) {
+  const [away, setAway] = useState(false)
+  useEffect(() => {
+    const update = () => setAway(scrollY > 400)
+    update()
+    addEventListener('scroll', update, { passive: true })
+    return () => removeEventListener('scroll', update)
+  }, [])
+  if (!count || !away) return null
+  return (
+    <button className="button primary large request-above" onClick={() => scrollTo({ top: 0 })}>
+      <Bell aria-hidden="true" /> {count === 1 ? 'A phone is waiting for an answer' : `${count} requests are waiting for an answer`}
+    </button>
+  )
 }
 
 function PairRequest({ request }: { request: ConsoleState['pairing'][number] }) {
@@ -166,39 +172,6 @@ function PairRequest({ request }: { request: ConsoleState['pairing'][number] }) 
           </button>
           <button className="button large" disabled={busy} onClick={() => act(() => admin(`/pairing/${request.id}/reject`))}>
             Reject
-          </button>
-        </div>
-      </div>
-    </section>
-  )
-}
-
-function RestoreRequest({ request }: { request: RestoreView }) {
-  const { busy, error, act } = useAction()
-  const [backup, setBackup] = useState(request.backups[0].id)
-  return (
-    <section className="request" aria-label="Contact restore request">
-      <Joint state="asking" />
-      <div className="request-body">
-        <h1>{request.deviceName} wants to restore contacts</h1>
-        <p>Choose the backup to send. Contacts that are already on the phone are kept and not added twice.</p>
-        <label className="field">
-          Contact backup
-          <select value={backup} onChange={(e) => setBackup(e.target.value)}>
-            {request.backups.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.deviceName}, {formatTime(b.savedAt)}, {plural(b.count, 'contact')}
-              </option>
-            ))}
-          </select>
-        </label>
-        {error && <Notice tone="bad">{error}</Notice>}
-        <div className="row">
-          <button className="button primary large" disabled={busy} onClick={() => act(() => admin(`/restores/${request.id}/approve`, 'POST', { backup }))}>
-            <Check aria-hidden="true" /> Send contacts
-          </button>
-          <button className="button large" disabled={busy} onClick={() => act(() => admin(`/restores/${request.id}/decline`))}>
-            Decline
           </button>
         </div>
       </div>
@@ -430,6 +403,7 @@ function Overview({ state, busy }: { state: ConsoleState; busy: boolean }) {
   const [showCode, setShowCode] = useState(false)
   const [permission, setPermission] = useState(window.Notification?.permission)
   const paired = state.devices.length > 0
+  const shown = shownCategories(state.library)
   const total = CATEGORIES.reduce((n, c) => n + state.library[c].bytes, 0)
   const used = state.disk.total - state.disk.free
   return (
@@ -452,7 +426,9 @@ function Overview({ state, busy }: { state: ConsoleState; busy: boolean }) {
         </section>
       )}
 
-      {permission === 'default' && (
+      <CheckResult state={state} />
+
+      {permission === 'default' && !state.tray && (
         <Notice tone="good">
           <Bell aria-hidden="true" />
           <span>Get a notification when a phone asks for a sync and this window is in the background.</span>
@@ -493,7 +469,7 @@ function Overview({ state, busy }: { state: ConsoleState; busy: boolean }) {
           </div>
           <table className="plain-table">
             <tbody>
-              {CATEGORIES.map((c) => (
+              {shown.map((c) => (
                 <tr key={c}>
                   <th scope="row">
                     <i className="dot" data-category={c} /> {CATEGORY[c].label}
@@ -505,13 +481,22 @@ function Overview({ state, busy }: { state: ConsoleState; busy: boolean }) {
             </tbody>
           </table>
           <h3>Backup drive</h3>
-          <div className="space-bar" aria-hidden="true">
-            <i style={{ width: `${state.disk.total ? (used / state.disk.total) * 100 : 0}%` }} />
-          </div>
-          <p className="muted">
-            {formatBytes(state.disk.free)} free of {formatBytes(state.disk.total)}
-          </p>
+          {state.drive.ready ? (
+            <>
+              <div className="space-bar" aria-hidden="true">
+                <i style={{ width: `${state.disk.total ? (used / state.disk.total) * 100 : 0}%` }} />
+              </div>
+              <p className="muted">
+                {formatBytes(state.disk.free)} free of {formatBytes(state.disk.total)}
+              </p>
+            </>
+          ) : (
+            <p>
+              <span className="status" data-tone="warn">Not connected</span>
+            </p>
+          )}
           <p className="muted path">{state.settings.root}</p>
+          <MirrorLine state={state} />
         </section>
       </div>
     </>
@@ -527,7 +512,8 @@ const FILE_STATUS = {
 function Activity({ state }: { state: ConsoleState }) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
-  const [status, setStatus] = useState('')
+  // A link can ask for one status, as in "#activity?status=failed".
+  const [status, setStatus] = useState(() => new URLSearchParams(location.hash.split('?')[1]).get('status') ?? '')
   const [offset, setOffset] = useState(0)
   const [page, setPage] = useState<{ total: number; rows: LedgerRow[] } | null>(null)
   const [checking, setChecking] = useState<number | null>(null)
@@ -590,7 +576,7 @@ function Activity({ state }: { state: ConsoleState }) {
         </label>
         <select aria-label="Type" value={category} onChange={filter(setCategory)}>
           <option value="">All types</option>
-          {CATEGORIES.map((c) => (
+          {shownCategories(state.library, category).map((c) => (
             <option key={c} value={c}>{CATEGORY[c].label}</option>
           ))}
         </select>
@@ -704,7 +690,7 @@ function DevicesView({ state }: { state: ConsoleState }) {
               </small>
               <Switch
                 label="Accept syncs automatically"
-                hint="Backups from this phone start without asking here. Restoring contacts always asks."
+                hint="Backups from this phone start without asking here. Restoring always asks."
                 checked={d.autoAccept}
                 onChange={(autoAccept) => act(() => admin(`/devices/${d.id}`, 'PUT', { autoAccept }))}
               />
@@ -798,6 +784,9 @@ function SettingsView({ state }: { state: ConsoleState }) {
         <p className="muted">Changes apply to new syncs. Files that are already here stay where they are.</p>
       </section>
 
+      <SecondCopy state={state} />
+      <CheckFiles state={state} save={save} />
+
       <section className="group">
         <h2>Transfer</h2>
         <form
@@ -875,6 +864,7 @@ function SettingsView({ state }: { state: ConsoleState }) {
 
       <Dialog open={browsing} className="modal" label="Choose a backup folder" onClose={() => setBrowsing(false)}>
         <FolderPicker
+          title="Choose a backup folder"
           start={settings.root}
           onClose={() => setBrowsing(false)}
           onPick={async (root) => {
@@ -884,66 +874,5 @@ function SettingsView({ state }: { state: ConsoleState }) {
         />
       </Dialog>
     </>
-  )
-}
-
-function FolderPicker({ start, onPick, onClose }: { start: string; onPick: (path: string) => Promise<void>; onClose: () => void }) {
-  const [path, setPath] = useState(start)
-  const [view, setView] = useState<{ path: string; parent: string | null; folders: { name: string; path: string }[] } | null>(null)
-  const [error, setError] = useState('')
-  const open = async (target: string) => {
-    setError('')
-    try {
-      const next = await admin<NonNullable<typeof view>>(`/folders?path=${encodeURIComponent(target)}`, 'GET')
-      setView(next)
-      setPath(next.path)
-    } catch (e) {
-      setError((e as Error).message)
-    }
-  }
-  useEffect(() => {
-    // The default folder may not exist yet, so fall back to the one above it.
-    admin<NonNullable<typeof view>>(`/folders?path=${encodeURIComponent(start)}`, 'GET').then(setView, () =>
-      open(start.replace(/[\\/][^\\/]+[\\/]?$/, '')).then(() => setPath(start)),
-    )
-  }, [])
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault()
-        onPick(path).catch((e) => setError(e.message))
-      }}
-    >
-      <h2>Choose a backup folder</h2>
-      <label className="field">
-        Folder path
-        <input value={path} onChange={(e) => setPath(e.target.value)} spellCheck={false} />
-      </label>
-      {error && <Notice tone="bad">{error}</Notice>}
-      <ul className="folders">
-        {view && view.parent !== null && (
-          <li>
-            <button type="button" onClick={() => open(view.parent!)}>
-              <ChevronLeft aria-hidden="true" /> Up one level
-            </button>
-          </li>
-        )}
-        {view?.folders.map((f) => (
-          <li key={f.path}>
-            <button type="button" onClick={() => open(f.path)}>
-              <Folder aria-hidden="true" /> {f.name}
-            </button>
-          </li>
-        ))}
-      </ul>
-      <div className="row">
-        <button className="button primary" disabled={!path}>
-          Use this folder
-        </button>
-        <button type="button" className="button" onClick={onClose}>
-          Cancel
-        </button>
-      </div>
-    </form>
   )
 }

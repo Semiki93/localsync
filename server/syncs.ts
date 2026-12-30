@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, open, readFile, rm, stat, statfs } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { open, readFile, rm, stat, statfs } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 import {
@@ -17,7 +17,8 @@ import {
   type SyncStatus,
   type SyncView,
 } from '../shared/protocol.ts'
-import { fingerprintFile, hashFile, insideRoot, placeFile, safeSegment, stripJpegGps, writeAtomic } from './files.ts'
+import { driveMissing, isGone, type Drives } from './drives.ts'
+import { fingerprintFile, hashFile, insideRoot, makeFolder, placeFile, safeSegment, stripJpegGps, writeAtomic } from './files.ts'
 import { sha256, type Identity } from './identity.ts'
 import type { DeviceRow, Store } from './store.ts'
 
@@ -84,9 +85,11 @@ function parseItems(input: unknown): ManifestItem[] {
       typeof i.name !== 'string' || typeof i.path !== 'string' || i.name.length > 1000 || i.path.length > 4000 ||
       !Number.isSafeInteger(i.size) || i.size <= 0 ||
       !Number.isFinite(i.capturedAt) || Math.abs(i.capturedAt) > 8.64e15 ||
-      !CATEGORIES.includes(i.category)
+      !CATEGORIES.includes(i.category) ||
+      (i.sha256 !== undefined && (typeof i.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(i.sha256)))
     ) throw bad()
-    return { id: i.id, name: i.name, path: i.path, size: i.size, category: i.category, capturedAt: i.capturedAt }
+    const { id, name, path, size, category, capturedAt, sha256 } = i
+    return { id, name, path, size, category, capturedAt, ...(sha256 && { sha256 }) }
   })
 }
 
@@ -94,26 +97,44 @@ export class SyncManager {
   private syncs = new Map<string, Sync>()
   private timer: NodeJS.Timeout
   private nextSend = 0
+  private placing = new Set<Promise<unknown>>()
   private store: Store
+  private drives: Drives
   private identity: Identity
   private settings: () => Settings
   private changed: () => void
+  private ended: () => void
 
-  constructor(store: Store, identity: Identity, settings: () => Settings, changed: () => void) {
+  constructor(store: Store, drives: Drives, identity: Identity, settings: () => Settings, changed: () => void, ended: () => void) {
     this.store = store
+    this.drives = drives
+    this.ended = ended
     this.identity = identity
     this.settings = settings
     this.changed = changed
     this.timer = setInterval(() => this.sweep(), 5000)
   }
 
-  stop() {
+  /** Waits for files that are getting their final name, because they still have to be written down. */
+  async stop() {
     clearInterval(this.timer)
     for (const s of this.syncs.values()) this.finish(s, 'interrupted')
+    await Promise.allSettled(this.placing)
   }
 
   get transferring() {
     return [...this.syncs.values()].some((s) => s.status === 'transferring')
+  }
+
+  /** One line for the tray icon. */
+  get headline() {
+    for (const s of this.syncs.values()) {
+      if (s.status === 'waiting') return `${s.device.name} wants to back up`
+      if (s.status !== 'transferring') continue
+      const bytes = [...s.lanes.values()].reduce((n, l) => n + l.bytes, s.bytesVerified)
+      return `Copying from ${s.device.name}, ${s.bytesNeeded ? Math.floor((bytes / s.bytesNeeded) * 100) : 100}%`
+    }
+    return null
   }
 
   private sweep() {
@@ -147,24 +168,44 @@ export class SyncManager {
       failed: s.failed.size,
     })
     this.changed()
+    this.ended()
   }
 
   private async freeSpace(root: string) {
-    let path = root
-    while (!existsSync(path)) {
-      const up = join(path, '..')
-      if (up === path) break
-      path = up
+    for (let path = root; ; ) {
+      try {
+        const s = await statfs(path)
+        return s.bavail * s.bsize
+      } catch (error) {
+        // A new backup folder is only created when the first file arrives.
+        const up = join(path, '..')
+        if (up === path || !isGone(error)) throw driveMissing()
+        path = up
+      }
     }
-    const s = await statfs(path)
-    return s.bavail * s.bsize
+  }
+
+  /** The copy of this very file. An edited version can have the same id, see `sha256` in the manifest. */
+  private async stored(deviceId: string, item: ManifestItem) {
+    return (await this.drives.lookup(deviceId, [item])).found.get(item.id)
+  }
+
+  /** A drive that is pulled out ends the sync. What arrived stays in the temp folder on that drive, so it can continue later. */
+  private async explain(s: Sync, error: unknown) {
+    if (error instanceof HttpError || (await this.drives.check(s.root))) return error
+    this.finish(s, 'interrupted')
+    return driveMissing()
   }
 
   async request(device: DeviceRow, body: { items?: unknown; previews?: unknown }) {
     const items = parseItems(body.items)
     const unique = new Map(items.map((i) => [i.id, i]))
     const list = [...unique.values()]
-    const needed = list.filter((i) => !this.store.findVerified(device.id, i.id))
+    const settings = this.settings()
+    if (!(await this.drives.check(settings.root))) throw driveMissing()
+    // Copies on an older backup drive that is not connected are needed too. Asking for them is the phone's choice.
+    const { found } = await this.drives.lookup(device.id, list)
+    const needed = list.filter((i) => !found.has(i.id))
     const names = new Map(list.map((i) => [i.id, i.name]))
     const previews = Array.isArray(body.previews)
       ? body.previews
@@ -172,7 +213,7 @@ export class SyncManager {
           .slice(0, 24)
           .map((p) => ({ id: p.id, name: names.get(p.id)!, image: p.image }))
       : []
-    const { root, template, stripGps } = this.settings()
+    const { root, template, stripGps } = settings
     const freeBytes = await this.freeSpace(root)
 
     for (const old of this.syncs.values()) if (old.device.id === device.id) this.finish(old, 'interrupted')
@@ -221,7 +262,9 @@ export class SyncManager {
   async accept(id: string) {
     const s = this.find(id)
     if (s.status !== 'waiting') throw new HttpError(409, 'not_waiting', 'This request is no longer waiting.')
+    if (!(await this.drives.open(s.root))) throw driveMissing()
     s.freeBytes = await this.freeSpace(s.root)
+    if (s.status !== 'waiting') throw new HttpError(409, 'not_waiting', 'This request is no longer waiting.')
     if (!this.hasRoom(s)) {
       this.changed()
       throw new HttpError(409, 'no_space', 'There is not enough free space for this backup.')
@@ -256,7 +299,9 @@ export class SyncManager {
   }
 
   private part(s: Sync, id: string) {
-    return join(s.root, TEMP, `${s.device.id}-${id}.part`)
+    // Parts of an older version of a file must not be continued with the new one.
+    const version = s.items.get(id)?.sha256?.slice(0, 16)
+    return join(s.root, TEMP, `${s.device.id}-${id}${version ? `-${version}` : ''}.part`)
   }
 
   private async offset(s: Sync, item: ManifestItem) {
@@ -276,18 +321,21 @@ export class SyncManager {
     s.token = null
     s.status = 'transferring'
     s.touchedAt = Date.now()
-    await mkdir(join(s.root, TEMP), { recursive: true })
     const resume: Record<string, number> = {}
     const already: Receipt[] = []
-    for (const item of s.items.values()) {
-      if (s.needed.has(item.id)) {
-        const at = await this.offset(s, item)
-        if (at) resume[item.id] = at
-        continue
-      }
-      const row = this.store.findVerified(device.id, item.id)
-      if (row) already.push(await this.receipt(device.id, item.id, row.content_hash, row.file_size, row.synced_at))
+    try {
+      if (!(await this.drives.check(s.root))) throw driveMissing()
+      await makeFolder(s.root, join(s.root, TEMP))
+    } catch (error) {
+      this.finish(s, 'interrupted')
+      throw await this.explain(s, error)
     }
+    for (const id of s.needed) {
+      const at = await this.offset(s, s.items.get(id)!)
+      if (at) resume[id] = at
+    }
+    const { found } = await this.drives.lookup(device.id, [...s.items.values()].filter((i) => !s.needed.has(i.id)))
+    for (const [id, row] of found) already.push(await this.receipt(device.id, id, row.content_hash, row.file_size, row.synced_at))
     this.changed()
     return { missing: [...s.needed], resume, already, lanes: LANES }
   }
@@ -315,7 +363,7 @@ export class SyncManager {
   async blobState(device: DeviceRow, sessionId: string, itemId: string) {
     const { s, item } = this.active(device, sessionId, itemId)
     await this.takeOver(s, itemId)
-    const row = this.store.findVerified(device.id, itemId)
+    const row = await this.stored(device.id, item)
     if (row) {
       return { offset: item.size, receipt: await this.receipt(device.id, itemId, row.content_hash, row.file_size, row.synced_at) }
     }
@@ -323,7 +371,7 @@ export class SyncManager {
   }
 
   /** Shared by every transfer, so the cap applies to the PC as a whole. */
-  private async throttle(bytes: number) {
+  async throttle(bytes: number) {
     const limit = this.settings().limitMBps * 1e6
     if (!limit) return
     const now = Date.now()
@@ -388,7 +436,8 @@ export class SyncManager {
       } finally {
         clearTimeout(stall)
         req.socket.removeListener('close', dropped)
-        await handle.close()
+        // Fails when the drive is gone. Whatever was not written is noticed by the checksum.
+        await handle.close().catch(() => {})
         lane.upload = null
         // Verification follows directly for the last part, so stay busy until then.
         if (at < item.size) lane.busy = false
@@ -397,6 +446,8 @@ export class SyncManager {
       s.touchedAt = Date.now()
       if (at < item.size) return { offset: at }
       return await this.verify(s, item, path, expected)
+    } catch (error) {
+      throw await this.explain(s, error)
     } finally {
       lane.busy = false
     }
@@ -407,7 +458,7 @@ export class SyncManager {
     const handle = await open(path, 'r+')
     let storedHash = contentHash
     try {
-      const matches = contentHash === expected && (await fingerprintFile(handle, item.size)) === item.id
+      const matches = contentHash === expected && contentHash === (item.sha256 ?? contentHash) && (await fingerprintFile(handle, item.size)) === item.id
       if (!matches) {
         await handle.close()
         await rm(path, { force: true })
@@ -428,15 +479,24 @@ export class SyncManager {
       await handle.close().catch(() => {})
     }
     if (!storedHash) storedHash = await hashFile(path)
+    const before = await this.drives.intact(s.device.id, contentHash)
     // Cancelling or revoking while the checksum ran must not add a file.
     if (s.status !== 'transferring') throw new HttpError(409, 'not_active', 'This sync has stopped.', { status: s.status })
-    const target = await placeFile(path, item, s.root, s.device.folder, s.template)
-    const syncedAt = Date.now()
-    this.store.record({
-      device: s.device, category: item.category, fingerprint: item.id, contentHash, storedHash,
-      originalPath: item.path, root: s.root, relativePath: relative(s.root, target), size: item.size,
-      capturedAt: item.capturedAt, syncedAt, status: 'verified',
-    })
+    const save = async () => {
+      const place = before
+        ? { root: before.root, relativePath: before.pc_relative_path, storedHash: before.stored_hash }
+        : { root: s.root, relativePath: relative(s.root, await placeFile(path, item, s.root, s.device.folder, s.template)), storedHash }
+      const syncedAt = Date.now()
+      this.store.record({
+        device: s.device, category: item.category, fingerprint: item.id, contentHash,
+        originalPath: item.path, size: item.size, capturedAt: item.capturedAt, syncedAt, status: 'verified', ...place,
+      })
+      return syncedAt
+    }
+    const saving = save()
+    this.placing.add(saving)
+    const syncedAt = await saving.finally(() => this.placing.delete(saving))
+    if (before) await rm(path, { force: true }).catch(() => {})
     s.done.add(item.id)
     s.failed.delete(item.id)
     s.bytesVerified += item.size
@@ -450,7 +510,12 @@ export class SyncManager {
     const s = this.find(String(body.sessionId), device.id)
     if (s.status === 'completed') return { files: s.done.size, failed: s.failed.size }
     if (s.status !== 'transferring') throw new HttpError(409, 'not_active', 'This sync has stopped.', { status: s.status })
-    await this.saveContactSnapshot(s)
+    try {
+      if (!(await this.drives.check(s.root))) throw driveMissing()
+      await this.saveContactSnapshot(s)
+    } catch (error) {
+      throw await this.explain(s, error)
+    }
     const left = [...s.needed].filter((id) => !s.done.has(id))
     for (const id of left) s.failed.add(id)
     this.finish(s, 'completed')
@@ -461,9 +526,12 @@ export class SyncManager {
   private async saveContactSnapshot(s: Sync) {
     const contacts = [...s.items.values()].filter((i) => i.category === 'contact')
     if (!contacts.some((c) => s.done.has(c.id))) return
+    const { found, unavailable } = await this.drives.lookup(s.device.id, contacts)
+    // A list with gaps would look like the newest full backup.
+    if (unavailable.length) return
     const cards: string[] = []
     for (const c of contacts) {
-      const row = this.store.findVerified(s.device.id, c.id)
+      const row = found.get(c.id)
       if (row) cards.push(await readFile(join(row.root, row.pc_relative_path), 'utf8'))
     }
     const d = new Date()
@@ -473,7 +541,7 @@ export class SyncManager {
     if (!insideRoot(s.root, folder)) return
     let target = join(folder, `contacts_${day}.vcf`)
     if (existsSync(target)) target = join(folder, `contacts_${day}_${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.vcf`)
-    await writeAtomic(target, cards.join(''))
+    await writeAtomic(target, cards.join(''), s.root)
   }
 
   private measure(s: Sync, bytes: number) {

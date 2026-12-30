@@ -113,7 +113,32 @@ object DeviceKey {
 
 data class Trust(val host: String, val pcName: String, val serverKey: String, val ca: String)
 
-class Pc(val name: String, val platform: String, val freeBytes: Long, val latency: Long)
+class Pc(
+    val name: String,
+    val platform: String,
+    val freeBytes: Long,
+    val latency: Long,
+    /** Syncs from this phone start without asking on the PC. */
+    val autoAccept: Boolean = false,
+    /** False when the backup folder is on a drive that is not connected. */
+    val driveReady: Boolean = true,
+    /** What this PC can do beyond the first version, see [Feature]. */
+    val features: Set<String> = emptySet(),
+)
+
+/** Names in the `features` list of a PC. */
+object Feature {
+    const val DEEP_VERIFY = "deep-verify"
+    const val MEDIA_RESTORE = "media-restore"
+}
+
+/** The PC has [verified]. It cannot tell for [unavailable], because the drive with those copies is not connected. */
+class LedgerCheck(val verified: Set<String>, val unavailable: Set<String>)
+
+private fun JSONObject.strings(name: String): Set<String> {
+    val list = optJSONArray(name) ?: return emptySet()
+    return HashSet<String>(list.length()).apply { for (i in 0 until list.length()) add(list.getString(i)) }
+}
 
 /**
  * One PC. With [trust] only certificates issued by the pinned PC are accepted.
@@ -150,14 +175,7 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
         for (connection in open) connection.disconnect()
     }
 
-    fun call(
-        method: String,
-        path: String,
-        length: Long = 0,
-        headers: Map<String, String> = emptyMap(),
-        type: String? = null,
-        write: ((OutputStream) -> Unit)? = null,
-    ): JSONObject {
+    private fun connect(method: String, path: String, headers: Map<String, String>): HttpsURLConnection {
         val address = if (host.contains(':')) host else "$host:$PORT"
         val connection = URL("https://$address/v1$path").openConnection() as HttpsURLConnection
         connection.sslSocketFactory = sockets
@@ -168,6 +186,39 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
         connection.requestMethod = method
         connection.useCaches = false
         for ((key, value) in headers) connection.setRequestProperty(key, value)
+        return connection
+    }
+
+    /** For answers that are too large to keep in memory. [read] gets the open connection. */
+    fun <T> download(path: String, headers: Map<String, String> = emptyMap(), read: (HttpsURLConnection) -> T): T = authed { auth ->
+        // Without this, Android asks for a compressed answer and hides its length.
+        val connection = connect("GET", path, auth + headers + ("Accept-Encoding" to "identity"))
+        connection.readTimeout = 30_000
+        open += connection
+        try {
+            val status = connection.responseCode
+            if (status >= 400) {
+                val text = connection.errorStream?.use { it.readBytes().decodeToString() } ?: "{}"
+                throw ApiError(status, runCatching { JSONObject(text) }.getOrDefault(JSONObject()))
+            }
+            // Closing a stream that was read to the end lets the next call reuse the connection.
+            connection.inputStream.use { read(connection) }
+        } catch (e: RuntimeException) {
+            throw IOException(e)
+        } finally {
+            open -= connection
+        }
+    }
+
+    fun call(
+        method: String,
+        path: String,
+        length: Long = 0,
+        headers: Map<String, String> = emptyMap(),
+        type: String? = null,
+        write: ((OutputStream) -> Unit)? = null,
+    ): JSONObject {
+        val connection = connect(method, path, headers)
         open += connection
         try {
             if (write != null) {
@@ -235,12 +286,41 @@ class Api(val host: String, private val trust: Trust? = null, private val connec
         get("/status")
         val started = System.nanoTime()
         val body = get("/status")
-        return Pc(body.getString("pcName"), body.getString("platform"), body.getLong("freeBytes"), maxOf(1, (System.nanoTime() - started) / 1_000_000))
+        return Pc(
+            body.getString("pcName"), body.getString("platform"), body.getLong("freeBytes"), maxOf(1, (System.nanoTime() - started) / 1_000_000),
+            body.optBoolean("autoAccept", false), body.optBoolean("driveReady", true), body.strings("features"),
+        )
     }
 
-    fun verified(ids: List<String>): Set<String> {
-        val list = send("/ledger/check", JSONObject().put("ids", JSONArray(ids))).getJSONArray("verified")
-        return HashSet<String>(list.length()).apply { for (i in 0 until list.length()) add(list.getString(i)) }
+    /** Asks which copies the PC still has, without reading them again. */
+    fun check(ids: List<String>): LedgerCheck {
+        val reply = send("/ledger/check", JSONObject().put("ids", JSONArray(ids)).put("partial", true))
+        // Without this list the answer means nothing, and must not pass as "the PC has none of them".
+        reply.getJSONArray("verified")
+        return LedgerCheck(reply.strings("verified"), reply.strings("unavailable"))
+    }
+
+    /**
+     * The PC reads every copy again and compares its checksum. Returns the ones that are fine, or null when [stopped].
+     * Anything unclear is an error, because originals are deleted based on this answer.
+     */
+    fun verify(ids: List<String>, stopped: () -> Boolean, progress: (done: Int, total: Int) -> Unit): Set<String>? {
+        val job = send("/ledger/verify", JSONObject().put("ids", JSONArray(ids))).getString("jobId")
+        var misses = 0
+        while (!stopped()) {
+            Thread.sleep(500)
+            val poll = try {
+                get("/ledger/verify/$job").also { misses = 0 }
+            } catch (e: IOException) {
+                if (++misses > 5) throw e
+                continue
+            }
+            progress(poll.getInt("done"), poll.getInt("total"))
+            if (!poll.getBoolean("finished")) continue
+            poll.getJSONArray("verified")
+            return poll.strings("verified")
+        }
+        return null
     }
 
     fun receiptIsValid(r: JSONObject, id: String, sha: String?): Boolean {

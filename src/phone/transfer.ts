@@ -1,7 +1,7 @@
 import { createSHA256 } from 'hash-wasm'
 import { CHUNK_SIZE, manifestText, type Receipt, type SyncStatus } from '../../shared/protocol.ts'
 import { ApiError, authed, authedPost, checkReceipt, sha256 } from './api.ts'
-import { makePreviews, type LocalItem } from './library.ts'
+import { HASH_KEY, makePreviews, type LocalItem } from './library.ts'
 import { put } from './storage.ts'
 
 export type Phase = 'asking' | 'waiting' | 'copying' | 'verifying' | 'completed' | 'declined' | 'cancelled' | 'interrupted'
@@ -144,7 +144,8 @@ export class Transfer {
       acceptToken,
       digest,
     })
-    for (const receipt of plan.already) if (await checkReceipt(receipt, receipt.id)) await this.markSynced(receipt)
+    const known = new Map(items.map((i) => [i.id, i]))
+    for (const receipt of plan.already) if (await checkReceipt(receipt, receipt.id)) await this.markSynced(receipt, known.get(receipt.id))
     const missing = new Set(plan.missing)
     const queue = items.filter((i) => missing.has(i.id))
     this.update({ phase: 'copying', items: queue, done: new Set(), bytesTotal: queue.reduce((n, i) => n + i.size, 0) })
@@ -163,8 +164,7 @@ export class Transfer {
           if (unreadable) break
         }
       }
-      if (receipt) {
-        await this.markSynced(receipt)
+      if (receipt && (await this.markSynced(receipt, item))) {
         this.verified += item.size
         this.update({ done: new Set(this.progress.done).add(item.id), bytesDone: this.verified })
       } else {
@@ -177,9 +177,16 @@ export class Transfer {
     this.update({ phase: 'completed' })
   }
 
-  private async markSynced(receipt: Receipt) {
+  /** False when the receipt is for other content, for example because the document was edited in the meantime. */
+  private async markSynced(receipt: Receipt, item?: LocalItem) {
+    if (item?.sha256) {
+      if (receipt.sha256 !== item.sha256) return false
+      await put('synced', HASH_KEY + item.sha256, receipt.syncedAt)
+      this.onSynced(HASH_KEY + item.sha256)
+    }
     await put('synced', receipt.id, receipt.syncedAt)
     this.onSynced(receipt.id)
+    return true
   }
 
   private async upload(item: LocalItem, offset: number, last: boolean): Promise<Receipt> {

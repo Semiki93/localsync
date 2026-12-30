@@ -5,6 +5,8 @@
   --bad: light-dark(#b3203f, #ff9bad);
   --photo: light-dark(#c27800, #ffc14d);
   --video: light-dark(#d8456b, #ff7d9b);
+  --audio: light-dark(#8a55d6, #c6a4ff);
+  --document: light-dark(#4c8712, #a9d95f);
   --contact: light-dark(#2f74e0, #7db2ff);
 }
 :root, [data-theme='evergreen'] {

@@ -1,4 +1,4 @@
-import { Check, FileUp, FolderPlus, History, Images, Laptop, Settings as Cog, Trash2, Upload, Users, WifiOff } from 'lucide-react'
+import { Check, FileText, FileUp, FolderPlus, History, Images, Laptop, Music, Settings as Cog, Trash2, Upload, Users, WifiOff } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CATEGORIES, buildMosaic, sumTotals, type Category, type PcStatus } from '../../shared/protocol.ts'
 import {
@@ -8,7 +8,7 @@ import {
 import { Appearance } from '../Appearance.tsx'
 import { ApiError, authed, authedPost, forgetPc, loadTrust, startPairing } from './api.ts'
 import {
-  EXTRA_FOLDER, askAccess, canPickFolders, cardsToItems, hasAccess, loadSources, pickFolder, saveSources, scan, toItem,
+  EXTRA_FOLDER, HASH_KEY, askAccess, canPickFolders, cardsToItems, hasAccess, isBackedUp, loadSources, pickFolder, saveSources, scan, toItem,
   type LocalItem, type Source,
 } from './library.ts'
 import { all, get, keys, put } from './storage.ts'
@@ -31,6 +31,8 @@ interface PastSync {
 }
 
 type Link = { state: 'connecting' | 'offline' | 'unpaired' | 'wrong-pc' } | { state: 'online'; pc: PcStatus; latency: number }
+
+const DOCUMENTS = '.pdf,.txt,.md,.rtf,.csv,.doc,.docx,.odt,.xls,.xlsx,.ods,.ppt,.pptx,.odp,.epub,.zip,application/pdf,text/plain'
 
 const contactPicker = (navigator as any).contacts as { select(p: string[], o: { multiple: boolean }): Promise<PickedContact[]> } | undefined
 
@@ -86,6 +88,9 @@ function useInstall() {
   }, [])
   return { trusted, prompt }
 }
+
+/** Older receivers refuse a request with a type of file they do not know. */
+const OPTIONAL: Category[] = ['audio', 'document']
 
 const TABS = ['backup', 'history', 'settings'] as const
 
@@ -150,16 +155,26 @@ export default function PhoneApp() {
 
   const items = useMemo(() => {
     const media = [...folderItems, ...pickedItems].filter((i) => prefs.extras || !EXTRA_FOLDER.test(i.path))
-    return [...new Map([...media, ...contactItems].map((i) => [i.id, i])).values()]
+    return [...new Map([...media, ...contactItems].map((i) => [i.id + (i.sha256 ?? ''), i])).values()]
   }, [folderItems, pickedItems, contactItems, prefs.extras])
 
   // The PC knows best what it still has, so ask whenever the list changes or the connection returns.
   const online = link.state === 'online'
+  const [features, setFeatures] = useState<readonly string[]>([])
+  useEffect(() => {
+    if (link.state === 'online') setFeatures(link.pc.features ?? [])
+  }, [link])
+  const driveMissing = online && link.pc.driveReady === false
   useEffect(() => {
     if (!online || !items.length) return
     let current = true
-    authedPost<{ verified: string[] }>('/ledger/check', { ids: items.map((i) => i.id) })
-      .then(({ verified }) => current && setSynced(new Set(verified)))
+    authedPost<{ verified: string[]; unavailable?: string[] }>('/ledger/check', { ids: items.map((i) => i.id), partial: true })
+      .then(({ verified, unavailable }) => {
+        // Copies on a drive that is not connected cannot be checked now, so what is known about them stays.
+        if (current) {
+          setSynced((old) => new Set([...verified, ...(unavailable ?? []).filter((id) => old.has(id)), ...[...old].filter((id) => id.startsWith(HASH_KEY))]))
+        }
+      })
       .catch(() => {})
     return () => {
       current = false
@@ -197,12 +212,12 @@ export default function PhoneApp() {
     if (!next.length) setFolderItems([])
     await rescan(next)
   }
-  const addFiles = (files: File[]) => attempt(async () => {
+  const addFiles = (files: File[], other: Category | null = null) => attempt(async () => {
     setScanning(0)
     try {
       const added: LocalItem[] = []
       for (const file of files) {
-        const item = await toItem(file, file.webkitRelativePath || `Picked/${file.name}`)
+        const item = await toItem(file, file.webkitRelativePath || `${other ? 'Documents' : 'Picked'}/${file.name}`, other)
         if (item) added.push(item)
         if (added.length % 10 === 0) setScanning(added.length)
       }
@@ -223,15 +238,17 @@ export default function PhoneApp() {
   })
   const importContacts = (file: File) => attempt(async () => saveContacts(parseVcf(await file.text())))
 
-  const stats = CATEGORIES.map((category) => {
+  const canSend = (category: Category) => !OPTIONAL.includes(category) || features.includes(category)
+  const stats = CATEGORIES.filter(canSend).map((category) => {
     const own = items.filter((i) => i.category === category)
-    const fresh = own.filter((i) => !synced.has(i.id))
+    const fresh = own.filter((i) => !isBackedUp(i, synced))
     return { category, total: own.length, fresh, bytes: fresh.reduce((n, i) => n + i.size, 0), on: !prefs.off.includes(category) }
   })
   const chosen = stats.filter((s) => s.on && s.fresh.length)
-  const batch = chosen.flatMap((s) => (s.category === 'contact' ? contactItems : s.fresh))
+  // Two versions of a document can share a fingerprint. The second one goes with the next sync.
+  const batch = [...new Map(chosen.flatMap((s) => (s.category === 'contact' ? contactItems : s.fresh)).map((i) => [i.id, i])).values()]
   const needsPower = prefs.charging && charging === false
-  const canSync = online && batch.length > 0 && scanning === null && !needsPower
+  const canSync = online && !driveMissing && batch.length > 0 && scanning === null && !needsPower
 
   const start = async () => {
     if (!canSync || transfer.current) return
@@ -266,15 +283,17 @@ export default function PhoneApp() {
 
   const blocked = !online
     ? 'Connect to the same network as your PC'
-    : scanning !== null
-      ? 'Reading your files'
-      : needsPower
-        ? 'Plug in your phone, or turn off "Only while charging"'
-        : !items.length
-          ? 'Add photos, videos or contacts first'
-          : !batch.length
-            ? 'Nothing new in the selected categories'
-            : ''
+    : driveMissing
+      ? 'Connect the backup drive to your PC first'
+      : scanning !== null
+        ? 'Reading your files'
+        : needsPower
+          ? 'Plug in your phone, or turn off "Only while charging"'
+          : !items.length
+            ? 'Add photos, videos or contacts first'
+            : !batch.length
+              ? 'Nothing new in the selected categories'
+              : ''
 
   return (
     <div className="phone">
@@ -293,7 +312,11 @@ export default function PhoneApp() {
                   </p>
                 </div>
               </div>
-              {online && <p className="pc-space">{formatBytes(link.pc.freeBytes)} free for backups</p>}
+              {online && (
+                <p className="pc-space">
+                  {driveMissing ? 'The backup drive is not connected to the PC. Your backups are not lost.' : `${formatBytes(link.pc.freeBytes)} free for backups`}
+                </p>
+              )}
               {!online && (
                 <button className="button on-dark" onClick={refresh}>
                   Try again
@@ -312,7 +335,7 @@ export default function PhoneApp() {
             )}
 
             <ul className="categories">
-              {stats.map(({ category, total, fresh, bytes, on }) => {
+              {stats.filter((s) => s.total > 0 || !OPTIONAL.includes(s.category)).map(({ category, total, fresh, bytes, on }) => {
                 const { label, icon: Icon } = CATEGORY[category]
                 const isContact = category === 'contact'
                 return (
@@ -372,9 +395,19 @@ export default function PhoneApp() {
                     <FolderPlus aria-hidden="true" /> Add folder
                   </button>
                 )}
-                <FileButton accept="image/*,video/*" multiple onFiles={addFiles}>
+                <FileButton accept="image/*,video/*" multiple onFiles={(files) => addFiles(files)}>
                   <Images aria-hidden="true" /> Pick files
                 </FileButton>
+                {features.includes('audio') && (
+                  <FileButton accept="audio/*" multiple onFiles={(files) => addFiles(files)}>
+                    <Music aria-hidden="true" /> Pick audio
+                  </FileButton>
+                )}
+                {features.includes('document') && (
+                  <FileButton accept={DOCUMENTS} multiple onFiles={(files) => addFiles(files, 'document')}>
+                    <FileText aria-hidden="true" /> Pick documents
+                  </FileButton>
+                )}
               </div>
             </section>
           </>

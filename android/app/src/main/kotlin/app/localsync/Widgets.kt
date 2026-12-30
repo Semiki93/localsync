@@ -185,6 +185,8 @@ fun Category.color(context: Context) = context.getColor(
     when (this) {
         Category.PHOTO -> R.color.photo
         Category.VIDEO -> R.color.video
+        Category.AUDIO -> R.color.audio
+        Category.DOCUMENT -> R.color.document
         Category.CONTACT -> R.color.contact
     },
 )
@@ -193,6 +195,8 @@ val Category.icon
     get() = when (this) {
         Category.PHOTO -> R.drawable.ic_photo
         Category.VIDEO -> R.drawable.ic_video
+        Category.AUDIO -> R.drawable.ic_audio
+        Category.DOCUMENT -> R.drawable.ic_document
         Category.CONTACT -> R.drawable.ic_contact
     }
 

@@ -1,5 +1,7 @@
-export type Category = 'photo' | 'video' | 'contact'
-export const CATEGORIES: Category[] = ['photo', 'video', 'contact']
+export type Category = 'photo' | 'video' | 'audio' | 'document' | 'contact'
+export const CATEGORIES: Category[] = ['photo', 'video', 'audio', 'document', 'contact']
+/** What a phone may ask for, so that new apps still work with older receivers. */
+export const FEATURES = ['deep-verify', 'media-restore', 'audio', 'document'] as const
 
 export const LAN_PORT = 48200
 export const CONSOLE_PORT = 48201
@@ -17,6 +19,8 @@ export interface ManifestItem {
   size: number
   category: Category
   capturedAt: number
+  /** Of the whole content. Phones send it for documents, because an edit can leave the fingerprint of a large file as it was. */
+  sha256?: string
 }
 
 export type SyncStatus =
@@ -91,6 +95,106 @@ export interface RestoreView {
   backups: { id: string; deviceName: string; savedAt: number; count: number }[]
 }
 
+/** One contact of a backup, listed in the console so that single contacts can be left out. */
+export interface ContactRow {
+  /** Position in the backup file. */
+  index: number
+  name: string
+  phone: string
+  email: string
+}
+
+/** A phone that wants photos, videos or other files back. */
+export interface MediaRestoreView {
+  id: string
+  deviceName: string
+  status: 'waiting' | 'copying' | 'completed' | 'declined' | 'cancelled' | 'interrupted'
+  /** Phones with a backup on this PC, including ones that are no longer paired. */
+  sources: { deviceId: string; deviceName: string; totals: Record<Category, CategoryTotals>; from: number | null; to: number | null }[]
+  filesTotal: number
+  filesDone: number
+  filesSkipped: number
+  filesFailed: number
+  bytesTotal: number
+  bytesDone: number
+}
+
+/** The answer to a media restore. Without `files`, everything that matches the other fields is sent. */
+export interface MediaRestoreChoice {
+  deviceId: string
+  categories: Category[]
+  /** Capture time in milliseconds, both ends included. */
+  from?: number | null
+  to?: number | null
+  /** Ledger ids. */
+  files?: number[]
+}
+
+export interface MediaRestoreFile {
+  id: number
+  name: string
+  /** Path on the phone that made the backup. */
+  path: string
+  size: number
+  category: Exclude<Category, 'contact'>
+  capturedAt: number
+  /** Of the copy on the PC, which is what the phone receives. */
+  sha256: string
+}
+
+export interface DriveState {
+  /** False when the backup folder is on a drive that is not connected. Nothing is copied or marked as deleted then. */
+  ready: boolean
+  root: string
+}
+
+export interface IntegrityState {
+  running: boolean
+  done: number
+  total: number
+  bytesDone: number
+  bytesTotal: number
+  /** Null before the first full check. */
+  last: { at: number; checked: number; damaged: number; missing: number; unavailable: number } | null
+}
+
+export interface MirrorState {
+  root: string | null
+  ready: boolean
+  running: boolean
+  /** Files that do not have a second copy yet. */
+  pending: number
+  pendingBytes: number
+  lastAt: number | null
+  error: string | null
+  /** The second copy is on the same drive, so it does not help when that drive fails. */
+  sameDrive: boolean
+}
+
+export interface GalleryItem {
+  id: number
+  deviceName: string
+  category: Category
+  name: string
+  album: string
+  size: number
+  capturedAt: number
+  /** Can be shown by a browser. */
+  viewable: boolean
+}
+
+export interface GalleryPage {
+  items: GalleryItem[]
+  /** Pass as `after` to get the next page. */
+  next: string | null
+}
+
+export interface GalleryFilters {
+  devices: { id: string; name: string }[]
+  albums: string[]
+  months: { month: string; count: number }[]
+}
+
 export interface SessionRow {
   id: string
   deviceName: string
@@ -108,6 +212,10 @@ export interface Settings {
   template: FolderTemplate
   limitMBps: number
   stripGps: boolean
+  /** Folder for a second copy, or null. */
+  mirrorRoot: string | null
+  /** Days between full checks of all files. 0 is off. */
+  integrityDays: number
 }
 
 export interface LedgerRow {
@@ -146,6 +254,12 @@ export interface ConsoleState {
   pairing: { id: string; name: string; code: string; address: string }[]
   syncs: SyncView[]
   restores: RestoreView[]
+  mediaRestores: MediaRestoreView[]
+  drive: DriveState
+  integrity: IntegrityState
+  mirror: MirrorState
+  /** An icon in the notification area shows new requests, so the console does not have to. */
+  tray: boolean
   sessions: SessionRow[]
   library: Record<Category, CategoryTotals>
 }
@@ -154,6 +268,10 @@ export interface PcStatus {
   pcName: string
   platform: string
   freeBytes: number
+  /** Syncs from this phone start without asking on the PC. */
+  autoAccept: boolean
+  driveReady: boolean
+  features: readonly string[]
 }
 
 /** The byte ranges hashed for the fast fingerprint. Small files are read whole. */
@@ -187,6 +305,8 @@ export const receiptText = (deviceId: string, r: Omit<Receipt, 'signature'>) =>
 export const emptyTotals = (): Record<Category, CategoryTotals> => ({
   photo: { count: 0, bytes: 0 },
   video: { count: 0, bytes: 0 },
+  audio: { count: 0, bytes: 0 },
+  document: { count: 0, bytes: 0 },
   contact: { count: 0, bytes: 0 },
 })
 

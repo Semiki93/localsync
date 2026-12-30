@@ -1,10 +1,13 @@
-import { sampleRanges, type Category, type ManifestItem } from '../../shared/protocol.ts'
+import { createSHA256 } from 'hash-wasm'
+import { CHUNK_SIZE, SAMPLE_SIZE, sampleRanges, type Category, type ManifestItem } from '../../shared/protocol.ts'
 import { sha256 } from './api.ts'
 import { get, put } from './storage.ts'
 import type { Card } from './vcard.ts'
 
 export interface LocalItem extends ManifestItem {
   file: File
+  /** Only for documents that the fingerprint does not cover completely, because an edit can leave it unchanged. */
+  sha256?: string
 }
 
 export interface Source {
@@ -19,6 +22,7 @@ type FolderHandle = FileSystemDirectoryHandle & {
 
 const PHOTO = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?|dng|raw|arw|cr2|nef)$/i
 const VIDEO = /\.(mp4|m4v|mov|3gp|3g2|mkv|webm|avi|mts|m2ts)$/i
+const AUDIO = /\.(mp3|m4a|aac|flac|wav|ogg|oga|opus|amr|wma|mid|midi)$/i
 export const EXTRA_FOLDER = /(^|\/)[^/]*(screenshots?|whatsapp)[^/]*\//i
 
 export const canPickFolders = 'showDirectoryPicker' in window
@@ -26,6 +30,7 @@ export const canPickFolders = 'showDirectoryPicker' in window
 export function categoryOf(file: { name: string; type: string }): Category | null {
   if (file.type.startsWith('image/') || PHOTO.test(file.name)) return 'photo'
   if (file.type.startsWith('video/') || VIDEO.test(file.name)) return 'video'
+  if (file.type.startsWith('audio/') || AUDIO.test(file.name)) return 'audio'
   return null
 }
 
@@ -65,8 +70,15 @@ async function fingerprint(file: File) {
   return sha256(new Uint8Array(await new Blob(parts).arrayBuffer()))
 }
 
-export async function toItem(file: File, path: string): Promise<LocalItem | null> {
-  const category = categoryOf(file)
+async function wholeHash(file: File) {
+  const hasher = await createSHA256()
+  for (let at = 0; at < file.size; at += CHUNK_SIZE) hasher.update(new Uint8Array(await file.slice(at, at + CHUNK_SIZE).arrayBuffer()))
+  return hasher.digest('hex')
+}
+
+/** Files that are not media only count as documents when someone picked them as such. */
+export async function toItem(file: File, path: string, other: Category | null = null): Promise<LocalItem | null> {
+  const category = categoryOf(file) ?? other
   if (!category || !file.size) return null
   const key = `${path}|${file.size}|${file.lastModified}`
   let id = await get<string>('fingerprints', key)
@@ -78,8 +90,20 @@ export async function toItem(file: File, path: string): Promise<LocalItem | null
     }
     await put('fingerprints', key, id)
   }
-  return { id, name: file.name, path, size: file.size, category, capturedAt: file.lastModified, file }
+  const item: LocalItem = { id, name: file.name, path, size: file.size, category, capturedAt: file.lastModified, file }
+  if (category === 'document' && file.size > SAMPLE_SIZE * 3) {
+    try {
+      item.sha256 = await wholeHash(file)
+    } catch {
+      return null
+    }
+  }
+  return item
 }
+
+/** Checksums of documents are remembered next to the fingerprints of files that the PC has. */
+export const HASH_KEY = 'sha256|'
+export const isBackedUp = (item: LocalItem, synced: Set<string>) => synced.has(item.id) && (!item.sha256 || synced.has(HASH_KEY + item.sha256))
 
 /** Reads the folders and reports progress. Known files reuse their saved fingerprint. */
 export async function scan(sources: Source[], onProgress: (found: number) => void, signal: AbortSignal) {

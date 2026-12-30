@@ -6,9 +6,34 @@ Version 1.3.0 is the first public release. Versions 1.0 to 1.2 were development 
 
 ## Unreleased
 
+### Added
+
+- Restore photos, videos, audio and documents to the same phone or a new one. Someone at the PC chooses what to send.
+- Choose single contacts when restoring a contact backup.
+- Back up audio and documents. Both are off until you turn them on in the app.
+- **Gallery** in the console, with filters for phone, type, album and month.
+- **Second copy** of all backups on another drive.
+- **Check all files** finds damaged and missing copies. It runs every month unless you change it.
+- **Back up automatically** while the phone charges, for phones whose syncs the PC accepts automatically. Off by default.
+- **Only on trusted Wi-Fi** in the Android app. Off by default.
+- An icon in the Windows notification area, with notifications for new requests.
+
 ### Changed
 
+- **Free up space** makes the PC read every copy again before anything is deleted on the phone.
+- A backed up file that was changed on the PC no longer counts as a copy when its size is different. The phone sends the original again.
+- The list of copied files is converted when this version starts for the first time.
 - The license is now MIT instead of GPL-3.0.
+
+### Fixed
+
+- When the drive with the backups was not connected, all files on it were noted as deleted, and copied a second time later. Files that were noted like this before are recognised again.
+- On Linux, a backup could go to the system drive when the backup drive was not mounted.
+
+### Permissions
+
+- The Android app can ask to read audio files, only when you turn on audio.
+- It can ask for the location, only when you turn on trusted Wi-Fi. Android requires this to read the name of the network.
 
 ## 1.4.0 - 2026-12-23
 

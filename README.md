@@ -1,12 +1,13 @@
 # LocalSync
 
-Back up photos, videos and contacts from an Android phone to your own Windows or Linux PC, over your home network or a USB cable. No cloud, no account.
+Back up photos, videos, audio, documents and contacts from an Android phone to your own Windows or Linux PC, over your home network or a USB cable. No cloud, no account.
 
 - **You decide.** The phone asks, and nothing is copied until you accept on the PC. You can turn on automatic approval for a phone you trust.
 - **Only new files.** Files that are already on the PC are skipped. Interrupted copies continue where they stopped.
 - **Checked copies.** Every file is compared with its SHA-256 checksum before it counts as backed up.
-- **Your folders.** Pick folders for photos and videos separately.
-- **Contacts too.** They are saved as standard vCard files, and can be restored to a new phone.
+- **Your folders.** Pick folders for each kind of file separately.
+- **And back again.** Restore contacts, photos, videos and other files to the same phone or a new one.
+- **Looks after your backup.** LocalSync can keep a second copy on another drive, and checks all files for damage every month.
 
 LocalSync has two parts: a small receiver on the PC, which you control in the browser at `http://localhost:48201`, and an app on the phone. There is also a web version for phones where you do not want to install the app.
 
@@ -38,15 +39,31 @@ On Windows, the console tells you when the firewall blocks phones. Choose **Allo
 
 **Folders.** Choose **Choose folders** in the app. Screenshots and WhatsApp folders are off until you turn them on.
 
-**Restore contacts.** Pair the new phone with the same PC and open **Settings > Restore contacts** in the app. Then pick a backup on the PC. Matching contacts are not added twice.
+**Audio and documents.** Both are off until you turn them on in the app. Audio starts with voice recordings only. For documents, you pick the folders yourself. Android does not allow picking the whole Download folder.
+
+**Automatic backup.** Turn on **Back up automatically** in the app, and **Accept syncs automatically** for this phone on the PC. The phone then backs up about once a day while it charges on Wi-Fi and the PC is reachable.
+
+**Trusted Wi-Fi.** Turn on **Only on trusted Wi-Fi** in the app to limit backups to networks you choose. A USB cable always works. Android only tells apps the name of a network when they have the location permission, and automatic backups need it "all the time". The name stays on the phone.
+
+**Gallery.** Browse everything that is backed up in the console, by phone, type, album or month. Documents open from their folder or as a download, never inside the console.
+
+**Restore contacts.** Pair the new phone with the same PC and open **Settings > Restore contacts** in the app. Then pick a backup on the PC, and leave out contacts you do not want. Matching contacts are not added twice.
+
+**Restore photos and files.** Open **Settings > Restore photos and files** in the app. Then choose on the PC which phone, which kinds of files and which dates to send. Files that are already on the phone are skipped, and restored files are not backed up a second time. If you reinstall the app, choose your document folders again before another restore, or documents can arrive twice.
+
+**Second copy.** Choose a folder on another drive under **Settings > Second copy** in the console. LocalSync copies every backed up file there too. It never deletes or replaces anything in that folder.
+
+**Check all files.** LocalSync reads all backed up files again every month and compares them with their checksums. You can change how often, or start a check yourself, in the console settings. Phones offer damaged files again if they still have them.
+
+**External drives.** When the drive with your backups is not connected, LocalSync waits for it and says so. It recognises the drive by a small file named `.localsync-folder`, so please keep that file.
 
 **Themes.** Pick one of six colour themes, and light or dark, under **Settings** on the PC and on the phone. Each device keeps its own choice.
 
 **USB cable.** Connect the phone, open **Settings > Use a USB cable** in the app and turn on USB tethering. Go back to LocalSync after about 15 seconds. Keep Wi-Fi on, because the PC can also use the phone's internet connection.
 
-**Free up space.** The app can delete originals after the PC confirms that it has them. Android always asks first. Deleting is permanent on the phone, so keep a second copy of anything important.
+**Free up space.** The app can delete originals of photos, videos and audio. The PC first reads each of its copies again, which can take a while, and only files with an undamaged copy are deleted. Android always asks first. Deleting is permanent on the phone, so keep a second copy of anything important.
 
-**Quit.** Choose **Settings > Quit LocalSync** in the console.
+**Quit.** Choose **Settings > Quit LocalSync** in the console. On Windows you can also use the LocalSync icon in the notification area.
 
 Backups go to `LocalSync` in your home folder unless you change it. Settings, keys and the list of copied files are in `%LOCALAPPDATA%\LocalSync` or `~/.local/share/localsync`. Uninstalling keeps both. If you added the Windows Firewall rule, remove "LocalSync" from the inbound rules yourself.
 
@@ -72,6 +89,7 @@ Only the USB 2.0 speed was measured with LocalSync, using large videos on a TECN
 - **Stay close to the router.** 5 GHz and 6 GHz lose speed quickly through walls.
 - **Use a USB cable when the Wi-Fi is slow.** USB-C is only the shape of the plug: many phones with it still use USB 2.0. For USB 3, the phone, the cable and the port on the PC must all support it.
 - **Many small files take longer** than a few large ones of the same total size.
+
 ## Security
 
 - The receiver only listens on private network addresses and only answers devices on the same network.
@@ -82,7 +100,7 @@ Only the USB 2.0 speed was measured with LocalSync, using large videos on a TECN
 
 ## Limits of the web version
 
-Browsers cannot read the whole gallery or all contacts, so you add folders or files yourself. They also cannot copy in the background, search the network for the PC, delete originals or restore contacts. The Android app does all of these.
+Browsers cannot read the whole gallery or all contacts, so you add folders or files yourself. They also cannot copy in the background, search the network for the PC, delete originals or restore anything. The Android app does all of these.
 
 ## Develop
 
@@ -90,13 +108,13 @@ Browsers cannot read the whole gallery or all contacts, so you add folders or fi
 npm install
 npm run build
 npm start
-npm test           # receiver and contact format
+npm test           # receiver, restores, storage and contact format
 npm run test:ui    # full web flow in Edge (Windows) or Chrome
 ```
 
 | Path | Contents |
 | --- | --- |
-| `server/` | Receiver: certificates, pairing, transfers, console API |
+| `server/` | Receiver: certificates, pairing, transfers, restores, integrity checks, second copy, console API |
 | `android/` | Android app in plain Kotlin, without other libraries |
 | `src/console/` | PC console |
 | `src/phone/` | Web version for phones |

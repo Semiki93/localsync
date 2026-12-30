@@ -7,6 +7,8 @@
     <color name="bad">#B3203F</color>
     <color name="photo">#C27800</color>
     <color name="video">#D8456B</color>
+    <color name="audio">#8A55D6</color>
+    <color name="document">#4C8712</color>
     <color name="contact">#2F74E0</color>
     <color name="evergreen_ground">#F1F5F3</color>
     <color name="evergreen_surface">#FFFFFF</color>

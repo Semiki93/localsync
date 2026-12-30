@@ -45,9 +45,9 @@ class Reminder : JobService() {
     private fun look() {
         val store = Store.of(this)
         val library = Library(this)
-        val chosen = Category.entries.filter { store.flag(it.key, true) }
+        val chosen = Category.entries.filter(store::includes)
         val recent = chosen.any { System.currentTimeMillis() - store.time("last_${it.key}") < 3 * DAY }
-        if (store.trust == null || recent || SyncService.progress?.phase?.running == true) return
+        if (store.trust == null || recent || Work.running || SyncService.progress?.phase?.running == true) return
         val waiting = chosen.map { it to library.count(it).fresh }.filter { it.second > 0 }
         if (waiting.isEmpty()) return
         val manager = getSystemService(NotificationManager::class.java)

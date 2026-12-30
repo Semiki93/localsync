@@ -23,6 +23,7 @@ try {
     lanPort: LAN_PORT,
     consolePort: CONSOLE_PORT,
     openConsole: true,
+    tray: true,
   })
   console.log(`LocalSync is running.\n\n  On this PC:  ${consoleUrl}`)
   for (const address of app.addresses()) console.log(`  On a phone:  http://${address}:${LAN_PORT}/get`)

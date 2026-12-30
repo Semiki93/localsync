@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, open, readFile, rename, rm, utimes, type FileHandle } from 'node:fs/promises'
-import { dirname, extname, join, resolve, sep } from 'node:path'
+import { mkdir, open, readFile, rename, rm, stat, utimes, type FileHandle } from 'node:fs/promises'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import exifr from 'exifr'
 import { sampleRanges, type FolderTemplate, type ManifestItem } from '../shared/protocol.ts'
 
@@ -22,9 +22,13 @@ export function safeSegment(name: string, fallback = 'file') {
   return clean || fallback
 }
 
-export async function hashFile(path: string) {
+/** `each` runs after every part. It can slow the reading down, or stop it by throwing. */
+export async function hashFile(path: string, each?: (bytes: number) => unknown) {
   const hash = createHash('sha256')
-  for await (const chunk of createReadStream(path, { highWaterMark: 1 << 20 })) hash.update(chunk)
+  for await (const chunk of createReadStream(path, { highWaterMark: 1 << 20 })) {
+    hash.update(chunk)
+    if (each) await each(chunk.length)
+  }
   return hash.digest('hex')
 }
 
@@ -54,6 +58,13 @@ async function captureDate(path: string, item: ManifestItem) {
 
 function folderFor(item: ManifestItem, date: Date, template: FolderTemplate) {
   if (item.category === 'contact') return ['Contacts']
+  const parents = item.path.split('/').slice(0, -1).filter(Boolean)
+  if (item.category === 'audio') return ['Audio', safeSegment(parents.at(-1) ?? '', 'Audio')]
+  if (item.category === 'document') {
+    // Documents keep their own folders, because the date says little about them.
+    if (parents[0]?.toLowerCase() === 'documents') parents.shift()
+    return ['Documents', ...parents.slice(0, 8).map((p) => safeSegment(p, 'Folder').slice(0, 60).replace(/[. ]+$/, ''))]
+  }
   const year = String(date.getFullYear())
   const month = String(date.getMonth() + 1).padStart(2, '0')
   if (template === 'flat') return []
@@ -111,6 +122,21 @@ export function insideRoot(root: string, path: string) {
   return resolve(path).startsWith(base.endsWith(sep) ? base : base + sep)
 }
 
+/**
+ * Creates the folders between the root and this one, but never the root itself. When its drive is gone,
+ * the copy must fail instead of going to a new folder on another drive.
+ */
+export async function makeFolder(root: string, folder: string) {
+  if (await stat(folder).then((s) => s.isDirectory(), () => false)) return
+  let path = resolve(root)
+  for (const part of relative(path, resolve(folder)).split(sep).filter(Boolean)) {
+    path = join(path, part)
+    await mkdir(path).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== 'EEXIST') throw e
+    })
+  }
+}
+
 function freeName(folder: string, name: string) {
   const ext = extname(name)
   const stem = name.slice(0, name.length - ext.length)
@@ -127,9 +153,10 @@ export function placeFile(part: string, item: ManifestItem, root: string, device
     const date = await captureDate(part, item)
     const folder = join(root, deviceFolder, ...folderFor(item, date, template))
     if (!insideRoot(root, folder)) throw new Error('Path leaves the backup folder')
-    await mkdir(folder, { recursive: true })
-    const target = join(folder, freeName(folder, safeSegment(item.name)))
+    // Fails when the drive is gone, before anything is created.
     await utimes(part, date, date)
+    await makeFolder(root, folder)
+    const target = join(folder, freeName(folder, safeSegment(item.name)))
     await rename(part, target)
     return target
   })
@@ -137,9 +164,9 @@ export function placeFile(part: string, item: ManifestItem, root: string, device
   return task
 }
 
-/** Writes through a temp file so a crash never leaves a partial result. */
-export async function writeAtomic(target: string, content: string) {
-  await mkdir(dirname(target), { recursive: true })
+/** Writes through a temp file so a crash never leaves a partial result. The root must be there already. */
+export async function writeAtomic(target: string, content: string, root: string) {
+  await makeFolder(root, dirname(target))
   const temp = `${target}.part`
   const handle = await open(temp, 'w')
   try {

@@ -1,5 +1,6 @@
 package app.localsync
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.IBinder
@@ -22,6 +24,7 @@ import java.io.Closeable
 import java.io.FileInputStream
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -51,7 +54,10 @@ class Progress(val pcName: String) {
     @Volatile var reconnecting = false
     @Volatile var message = ""
     val failed = ArrayList<String>()
+    /** Originals that the PC received and checked in this sync. */
     val copied = ArrayList<Uri>()
+    /** Originals that were on the PC before. Their copies are not checked in a sync. */
+    val present = ArrayList<Uri>()
     /** The question about deleting originals opens by itself only once. */
     var offered = false
 }
@@ -59,7 +65,21 @@ class Progress(val pcName: String) {
 private class Stopped(val phase: Phase, message: String = "") : Exception(message)
 private class Unreadable : Exception()
 
-private class Outgoing(val fp: String, val category: Category, val name: String, val path: String, val size: Long, val capturedAt: Long, val media: Media?, val data: ByteArray?)
+/** Comes from [media], [document] or [data], for a contact. */
+private class Outgoing(
+    val fp: String,
+    val category: Category,
+    val name: String,
+    val path: String,
+    val size: Long,
+    val capturedAt: Long,
+    val media: Media? = null,
+    val data: ByteArray? = null,
+    val document: Document? = null,
+) {
+    /** Documents with the same fingerprint as this file. One request can hold a fingerprint only once. */
+    val twins = ArrayList<Document>()
+}
 
 /** One of the files that are sent at the same time, with its own reusable buffer. */
 private class Lane(size: Int) {
@@ -67,23 +87,51 @@ private class Lane(size: Int) {
     @Volatile var bytes = 0L
 }
 
+/** A backup and a restore share the disk, the network and the PC, so only one of them runs at a time. */
+object Work {
+    private val busy = AtomicBoolean()
+    val running get() = busy.get()
+    fun take() = busy.compareAndSet(false, true)
+    fun done() = busy.set(false)
+}
+
+/** Keeps the processor and Wi-Fi at work while the screen is off. */
+class Awake(context: Context) : Closeable {
+    private val cpu = context.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "localsync:copy")
+    @Suppress("DEPRECATION")
+    private val wifi = context.applicationContext.getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "localsync")
+
+    init {
+        cpu.acquire(6 * 3_600_000L)
+        wifi.acquire()
+    }
+
+    override fun close() {
+        if (wifi.isHeld) wifi.release()
+        if (cpu.isHeld) cpu.release()
+    }
+}
+
+/** Shows a sync that someone started by hand. */
 class SyncService : Service() {
     companion object {
-        private const val CHUNK = 4 * 1024 * 1024
-        private const val PRIORITY = android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE
-        private const val RETRY_MS = 120_000L
         private const val CHANNEL = "sync"
         private const val CANCEL = "cancel"
 
         @Volatile
         var progress: Progress? = null
 
+        /** The running sync, which can also be an automatic one. Empty again as soon as it ends. */
+        @SuppressLint("StaticFieldLeak")
+        @Volatile
+        var engine: SyncEngine? = null
+
         /** The activity sets this, so the result is only notified when nobody is looking. */
         @Volatile
         var watched = false
 
         fun start(context: Context) {
-            if (progress?.phase?.running == true) return
+            if (progress?.phase?.running == true || Work.running) return
             progress = Progress(Store.of(context).trust?.pcName.orEmpty())
             context.startForegroundService(Intent(context, SyncService::class.java))
         }
@@ -93,13 +141,90 @@ class SyncService : Service() {
         }
     }
 
-    private lateinit var api: Api
-    private lateinit var store: Store
-    private lateinit var library: Library
     private lateinit var notifications: NotificationManager
     private var worker: Thread? = null
+    private var own: SyncEngine? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == CANCEL) {
+            (own ?: engine)?.halt(Phase.CANCELLED)
+            if (worker == null) stopSelf()
+            return START_NOT_STICKY
+        }
+        val p = progress ?: Progress(Store.of(this).trust?.pcName.orEmpty()).also { progress = it }
+        notifications = getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Backups", NotificationManager.IMPORTANCE_LOW))
+        startForeground(1, notice(p), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (worker != null) return START_NOT_STICKY
+        val sync = SyncEngine(this, p) { notifications.notify(1, notice(p)) }
+        own = sync
+        worker = Thread({
+            sync.run()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (!watched) notifications.notify(2, notice(p))
+            stopSelf()
+        }, "sync").apply { start() }
+        return START_NOT_STICKY
+    }
+
+    /** Android 15 and later limit how long a copy may run in the background per day. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        own?.halt(Phase.INTERRUPTED)
+    }
+
+    override fun onDestroy() {
+        if (worker?.isAlive == true) own?.halt(Phase.INTERRUPTED)
+    }
+
+    private fun notice(p: Progress): Notification {
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val builder = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_upload)
+            .setColor(getColor(R.color.primary))
+            .setContentTitle(if (p.reconnecting) "Reconnecting to your PC" else p.phase.title)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+        if (!p.phase.running) {
+            return builder.setAutoCancel(true).setContentText(if (p.phase == Phase.COMPLETED) "${plural(p.verified, "file")} verified on ${p.pcName}" else p.message).build()
+        }
+        val stop = PendingIntent.getService(this, 1, Intent(this, SyncService::class.java).setAction(CANCEL), PendingIntent.FLAG_IMMUTABLE)
+        builder.setOngoing(true).addAction(Notification.Action.Builder(null, "Cancel sync", stop).build())
+        if (p.phase == Phase.COPYING && p.bytesTotal > 0) {
+            builder.setProgress(100, (p.bytesDone * 100 / p.bytesTotal).toInt(), false).setContentText("${p.position} of ${p.categories.size} files")
+        }
+        return builder.build()
+    }
+}
+
+/** The sync itself: finds what is new, asks the PC and copies. It works in a service and in a background job. */
+class SyncEngine(
+    private val context: Context,
+    private val p: Progress,
+    /** Nobody asked for this one, so it must not make the PC ask anybody either. */
+    private val automatic: Boolean = false,
+    private val changed: () -> Unit = {},
+) {
+    private companion object {
+        const val CHUNK = 4 * 1024 * 1024
+        const val PRIORITY = android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE
+        const val RETRY_MS = 120_000L
+    }
+
+    private lateinit var api: Api
+    private val store = Store.of(context)
+    private val library = Library(context)
+    private val contentResolver = context.contentResolver
     private var sessionId = ""
     private var lastNotice = 0L
+    private var host = ""
+
+    @Volatile
+    private var network: Network? = null
+
+    @Volatile
+    private var worker: Thread? = null
 
     @Volatile
     private var stop: Phase? = null
@@ -113,29 +238,8 @@ class SyncService : Service() {
     private var lanes: List<Lane> = emptyList()
     private var finishedBytes = 0L
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == CANCEL) {
-            halt(Phase.CANCELLED)
-            if (worker == null) stopSelf()
-            return START_NOT_STICKY
-        }
-        notifications = getSystemService(NotificationManager::class.java)
-        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Backups", NotificationManager.IMPORTANCE_LOW))
-        startForeground(1, notice(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        if (worker == null) worker = Thread(::run, "sync").apply { start() }
-        return START_NOT_STICKY
-    }
-
-    /** Android 15 and later limit how long a copy may run in the background per day. */
-    override fun onTimeout(startId: Int, fgsType: Int) = halt(Phase.INTERRUPTED)
-
-    override fun onDestroy() {
-        if (worker?.isAlive == true) halt(Phase.INTERRUPTED)
-    }
-
-    private fun halt(phase: Phase) {
+    /** Ends the sync soon, from any thread. */
+    fun halt(phase: Phase) {
         if (stop != null) return
         stop = phase
         worker?.interrupt()
@@ -157,60 +261,88 @@ class SyncService : Service() {
         }
     }
 
-    private fun run() {
+    /** Returns when the sync has ended. [Progress.phase] tells how. */
+    fun run() {
         android.os.Process.setThreadPriority(PRIORITY)
-        val p = checkNotNull(progress)
-        store = Store.of(this)
-        library = Library(this)
-        val cpu = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "localsync:copy")
-        @Suppress("DEPRECATION")
-        val wifi = applicationContext.getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "localsync")
+        worker = Thread.currentThread()
+        if (!Work.take()) {
+            p.message = "Another backup or restore is still running."
+            p.phase = Phase.INTERRUPTED
+            return
+        }
+        SyncService.engine = this
         try {
-            cpu.acquire(6 * 3_600_000L)
-            wifi.acquire()
+            val phase = Awake(context).use { attempt() }
+            Thread.interrupted()
+            if (phase == Phase.CANCELLED) giveUp()
+            record(phase)
+            p.phase = phase
+        } finally {
+            SyncService.engine = null
+            Work.done()
+        }
+    }
+
+    private fun attempt(): Phase {
+        try {
             val trust = store.trust ?: throw Stopped(Phase.INTERRUPTED, "This phone is not paired.")
-            api = Api(trust.host, trust)
+            host = trust.host
+            network = HomeWifi.network(context)
+            HomeWifi.problem(context, host)?.let { throw Stopped(Phase.INTERRUPTED, it) }
+            check()
+            api = Api(host, trust)
             sync(p)
-            p.phase = Phase.COMPLETED
+            return Phase.COMPLETED
         } catch (e: Stopped) {
             p.message = e.message.orEmpty()
-            p.phase = e.phase
+            return e.phase
         } catch (e: ApiError) {
             val cancelled = e.code == "not_active" && e.body.optString("status") == "cancelled"
             p.message = if (cancelled) "The sync was stopped on the PC." else e.message.orEmpty()
-            p.phase = if (cancelled) Phase.CANCELLED else Phase.INTERRUPTED
+            return if (cancelled) Phase.CANCELLED else Phase.INTERRUPTED
         } catch (e: Exception) {
             p.message = if (e is IOException) "The PC could not be reached." else "Something went wrong on this phone."
-            p.phase = stop ?: Phase.INTERRUPTED
-        } finally {
-            if (wifi.isHeld) wifi.release()
-            if (cpu.isHeld) cpu.release()
+            return stop ?: Phase.INTERRUPTED
         }
-        Thread.interrupted()
-        if (p.phase == Phase.CANCELLED && sessionId.isNotEmpty()) {
-            try {
-                api.send("/sync/cancel", JSONObject().put("sessionId", sessionId))
-            } catch (_: Exception) {
-                // The PC ends idle sessions by itself.
-            }
-        }
-        store.addHistory(PastSync(System.currentTimeMillis(), p.phase.name, p.verified, p.bytesDone, p.failed.size, p.pcName))
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        if (!watched) notifications.notify(2, notice())
-        stopSelf()
     }
 
-    private fun gather(p: Progress): List<Outgoing> {
+    private fun giveUp() {
+        if (sessionId.isEmpty()) return
+        try {
+            api.send("/sync/cancel", JSONObject().put("sessionId", sessionId))
+        } catch (_: Exception) {
+            // The PC ends idle sessions by itself.
+        }
+    }
+
+    /** Android stops long background work and lets it go on later. The history only lists such a part when it copied something. */
+    private fun record(phase: Phase) {
+        if (automatic && p.verified == 0) return
+        val status = if (automatic && phase == Phase.INTERRUPTED) "PAUSED" else phase.name
+        store.addHistory(PastSync(System.currentTimeMillis(), status, p.verified, p.bytesDone, p.failed.size, p.pcName))
+    }
+
+    /** A copy that began on a trusted network must not go on when the phone joined another one. */
+    private fun checkWifi() {
+        val now = HomeWifi.network(context) ?: return
+        if (now == network) return
+        HomeWifi.problem(context, host)?.let { throw Stopped(Phase.INTERRUPTED, it) }
+        network = now
+    }
+
+    /** Older receivers refuse a whole request when it has a category they do not know. */
+    private fun gather(p: Progress, features: Set<String>): List<Outgoing> {
+        fun wanted(category: Category) = store.includes(category) && (!category.later || category.key in features)
         val list = LinkedHashMap<String, Outgoing>()
-        for (category in listOf(Category.PHOTO, Category.VIDEO)) {
-            if (!store.flag(category.key, true)) continue
+        for (category in Category.MEDIA) {
+            if (!wanted(category)) continue
             val fresh = ArrayList<Media>()
             library.eachMedia(category) { item, synced -> if (!synced) fresh += item }
             for (item in fresh) {
                 check()
                 try {
                     val fp = library.fingerprint(item)
-                    list.getOrPut(fp) { Outgoing(fp, category, item.name, item.path, item.size, item.capturedAt, item, null) }
+                    list.getOrPut(fp) { Outgoing(fp, category, item.name, item.path, item.size, item.capturedAt, media = item) }
                 } catch (_: Exception) {
                     check()
                     p.failed += item.name
@@ -218,7 +350,7 @@ class SyncService : Service() {
                 p.prepared++
             }
         }
-        if (store.flag(Category.CONTACT.key, true)) {
+        if (wanted(Category.CONTACT)) {
             val cards = library.contacts()
             val synced = store.syncedContacts()
             // The PC also writes a dated file with everyone, so it needs the full list.
@@ -226,8 +358,27 @@ class SyncService : Service() {
                 val now = System.currentTimeMillis()
                 for (card in cards) {
                     val name = "${card.name.take(80)}.vcf"
-                    list[card.fp] = Outgoing(card.fp, Category.CONTACT, name, "Contacts/$name", card.data.size.toLong(), now, null, card.data)
+                    list[card.fp] = Outgoing(card.fp, Category.CONTACT, name, "Contacts/$name", card.data.size.toLong(), now, data = card.data)
                 }
+            }
+        }
+        if (wanted(Category.DOCUMENT)) {
+            val fresh = ArrayList<Document>()
+            library.eachDocument({ p.failed += "${it.ifEmpty { "Storage" }} (Android closed this folder)" }) { item, synced -> if (!synced) fresh += item }
+            for (item in fresh) {
+                check()
+                try {
+                    val fp = library.fingerprint(item)
+                    // A large file can change where the fingerprint does not look, so the PC also gets the full checksum.
+                    if (item.size > Library.WHOLE) library.contentHash(item, ::check)
+                    val same = list[fp]
+                    if (same != null) same.twins += item
+                    else list[fp] = Outgoing(fp, Category.DOCUMENT, item.name, item.path, item.size, item.modified, document = item)
+                } catch (_: Exception) {
+                    check()
+                    p.failed += item.name
+                }
+                p.prepared++
             }
         }
         return list.values.toList()
@@ -252,13 +403,15 @@ class SyncService : Service() {
     }
 
     private fun sync(p: Progress) {
-        val items = gather(p)
+        val later = Category.entries.any { it.later && store.includes(it) }
+        val items = gather(p, if (later) api.status().features else emptySet())
         if (items.isEmpty()) throw Stopped(Phase.INTERRUPTED, "There is nothing new that can be read.")
         val list = JSONArray()
         for (i in items) {
+            // Leaves the field out when there is no checksum.
             list.put(
                 JSONObject().put("id", i.fp).put("name", i.name).put("path", i.path).put("size", i.size)
-                    .put("category", i.category.key).put("capturedAt", i.capturedAt),
+                    .put("category", i.category.key).put("capturedAt", i.capturedAt).putOpt("sha256", i.document?.let(store::contentHash)),
             )
         }
         val request = JSONObject().put("items", list).put("previews", previews(items))
@@ -272,7 +425,12 @@ class SyncService : Service() {
             pause(1000)
             check()
             val poll = steady(p) { api.get("/sync/request/$sessionId") }
-            when (poll.getString("status")) {
+            val status = poll.getString("status")
+            if (automatic && status == "waiting") {
+                giveUp()
+                throw Stopped(Phase.INTERRUPTED, "The PC wanted to ask someone first.")
+            }
+            when (status) {
                 "waiting", "accepted" -> if (!poll.isNull("acceptToken")) token = poll.getString("acceptToken")
                 "declined" -> throw Stopped(Phase.DECLINED)
                 "cancelled" -> throw Stopped(Phase.CANCELLED, "The sync was stopped on the PC.")
@@ -288,8 +446,10 @@ class SyncService : Service() {
             val receipt = already.getJSONObject(i)
             val item = byId[receipt.getString("id")] ?: continue
             if (api.receiptIsValid(receipt, item.fp, null)) {
-                store.markSynced(item.fp, item.media == null)
-                item.media?.let { synchronized(p.copied) { p.copied += it.uri } }
+                val sha = receipt.getString("sha256")
+                if (item.document != null) confirm(p, item.document, sha, "the PC keeps an older version") else store.markSynced(item.fp, item.category == Category.CONTACT)
+                for (twin in item.twins) confirm(p, twin, sha, "comes along next time")
+                item.media?.let { synchronized(p.copied) { p.present += it.uri } }
             }
         }
         val missing = plan.getJSONArray("missing")
@@ -307,6 +467,15 @@ class SyncService : Service() {
         steady(p) { api.send("/sync/complete", JSONObject().put("sessionId", sessionId)) }
         val now = System.currentTimeMillis()
         for (category in items.map { it.category }.distinct()) store.setTime("last_${category.key}", now)
+    }
+
+    /**
+     * For a document that was not sent itself. It only counts as backed up when the copy with checksum [sha] has the same content.
+     * Otherwise it stays new, and [reason] tells the user.
+     */
+    private fun confirm(p: Progress, item: Document, sha: String, reason: String) {
+        if (item.size <= Library.WHOLE || store.contentHash(item) == sha) store.markSynced(item)
+        else synchronized(p) { p.failed += "${item.name} ($reason)" }
     }
 
     /** Sends several files at once. Returns when every lane has ended. */
@@ -360,7 +529,11 @@ class SyncService : Service() {
                 if (e.code != "checksum") throw e
             }
         }
-        if (receipt != null) store.markSynced(item.fp, item.media == null)
+        if (receipt != null) {
+            // The receipt has the checksum of exactly the bytes that were read from this phone.
+            if (item.document != null) store.markSynced(item.document) else store.markSynced(item.fp, item.category == Category.CONTACT)
+            for (twin in item.twins) confirm(p, twin, receipt.getString("sha256"), "comes along next time")
+        }
         synchronized(p) {
             lane.bytes = 0
             if (receipt != null) {
@@ -391,6 +564,7 @@ class SyncService : Service() {
                 if (SystemClock.elapsedRealtime() - started > RETRY_MS) {
                     throw Stopped(Phase.INTERRUPTED, "The PC stayed out of reach. Finished files are safe.")
                 }
+                checkWifi()
                 p.reconnecting = true
                 p.speed = 0
                 show()
@@ -407,7 +581,7 @@ class SyncService : Service() {
     private fun source(item: Outgoing): Source {
         if (item.data != null) return Source({ from, length, into -> item.data.copyInto(into, 0, from.toInt(), from.toInt() + length) }, null)
         val file = try {
-            library.open(item.media!!)
+            if (item.document != null) library.open(item.document) else library.open(item.media!!)
         } catch (_: Exception) {
             throw Unreadable()
         }
@@ -525,26 +699,6 @@ class SyncService : Service() {
 
     private fun show() {
         lastNotice = SystemClock.elapsedRealtime()
-        notifications.notify(1, notice())
-    }
-
-    private fun notice(): Notification {
-        val p = checkNotNull(progress)
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val builder = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_upload)
-            .setColor(getColor(R.color.primary))
-            .setContentTitle(if (p.reconnecting) "Reconnecting to your PC" else p.phase.title)
-            .setContentIntent(open)
-            .setOnlyAlertOnce(true)
-        if (!p.phase.running) {
-            return builder.setAutoCancel(true).setContentText(if (p.phase == Phase.COMPLETED) "${plural(p.verified, "file")} verified on ${p.pcName}" else p.message).build()
-        }
-        val stop = PendingIntent.getService(this, 1, Intent(this, SyncService::class.java).setAction(CANCEL), PendingIntent.FLAG_IMMUTABLE)
-        builder.setOngoing(true).addAction(Notification.Action.Builder(null, "Cancel sync", stop).build())
-        if (p.phase == Phase.COPYING && p.bytesTotal > 0) {
-            builder.setProgress(100, (p.bytesDone * 100 / p.bytesTotal).toInt(), false).setContentText("${p.position} of ${p.categories.size} files")
-        }
-        return builder.build()
+        changed()
     }
 }

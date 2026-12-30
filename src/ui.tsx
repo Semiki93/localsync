@@ -1,11 +1,13 @@
-import { Image, UserRound, Video, type LucideIcon } from 'lucide-react'
+import { FileText, Image, Music, UserRound, Video, type LucideIcon } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import type { Category, CategoryTotals, MosaicCell, SyncStatus } from '../shared/protocol.ts'
+import { CATEGORIES, type Category, type CategoryTotals, type MosaicCell, type SyncStatus } from '../shared/protocol.ts'
 
 export const CATEGORY: Record<Category, { label: string; one: string; icon: LucideIcon }> = {
   photo: { label: 'Photos', one: 'photo', icon: Image },
   video: { label: 'Videos', one: 'video', icon: Video },
+  audio: { label: 'Audio', one: 'audio file', icon: Music },
+  document: { label: 'Documents', one: 'document', icon: FileText },
   contact: { label: 'Contacts', one: 'contact', icon: UserRound },
 }
 
@@ -55,12 +57,16 @@ export function describeTotals(totals: Record<Category, CategoryTotals>) {
   return parts.length ? new Intl.ListFormat('en-GB').format(parts) : 'no new items'
 }
 
+/** Audio and documents only take up room once there are some. */
+export const shownCategories = (totals: Record<Category, CategoryTotals>, chosen = '') =>
+  CATEGORIES.filter((c) => totals[c].count > 0 || c === chosen || (c !== 'audio' && c !== 'document'))
+
 export const platformName = (p: string) => (p === 'win32' ? 'Windows' : p === 'linux' ? 'Linux' : p === 'darwin' ? 'macOS' : p)
 
-/** The current tab lives in the URL hash, so the back button works. */
+/** The current tab lives in the URL hash, so the back button works. A tab can have options after a question mark. */
 export function useTab<T extends string>(tabs: readonly T[]) {
   const read = () => {
-    const tab = location.hash.slice(1) as T
+    const tab = location.hash.slice(1).split('?')[0] as T
     return tabs.includes(tab) ? tab : tabs[0]
   }
   const [tab, setTab] = useState(read)

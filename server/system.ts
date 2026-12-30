@@ -47,6 +47,12 @@ export function openUrl(url: string) {
   else run('xdg-open', [url])
 }
 
+export function openFolder(path: string) {
+  if (!existsSync(path)) return
+  if (windows) run('explorer.exe', [`"${path}"`], true)
+  else run('xdg-open', [path])
+}
+
 export function revealFile(path: string) {
   if (windows) run('explorer.exe', [`/select,"${path}"`], true)
   else run('xdg-open', [dirname(path)])

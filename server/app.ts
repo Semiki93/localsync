@@ -1,24 +1,33 @@
 import { mkdirSync, statSync, createReadStream, existsSync } from 'node:fs'
-import { access, constants, mkdir, statfs } from 'node:fs/promises'
+import { statfs } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http'
 import { createServer as createTlsServer } from 'node:https'
 import { createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net'
 import { hostname } from 'node:os'
 import { extname, isAbsolute, join, normalize, resolve } from 'node:path'
-import type { ConsoleState, FolderTemplate, Settings } from '../shared/protocol.ts'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { FEATURES, type ConsoleState, type FolderTemplate, type Settings } from '../shared/protocol.ts'
 import { Certificates } from './certs.ts'
 import { Devices } from './devices.ts'
+import { Drives, driveMissing } from './drives.ts'
 import { openFirewall, readFirewall } from './firewall.ts'
-import { hashFile, insideRoot } from './files.ts'
+import { insideRoot } from './files.ts'
+import { Gallery } from './gallery.ts'
 import { Identity } from './identity.ts'
+import { Integrity, type IntegrityTimes } from './integrity.ts'
+import { MediaRestores } from './mediaRestores.ts'
+import { Mirror } from './mirror.ts'
 import { Restores } from './restores.ts'
+import { SECURITY } from './serve.ts'
 import { Store } from './store.ts'
 import { HttpError, SyncManager } from './syncs.ts'
+import { Tray } from './tray.ts'
 import {
   SleepGuard,
   defaultRoot,
   lanAddresses,
   listFolders,
+  openFolder,
   openUrl,
   revealFile,
   subnetCheck,
@@ -35,9 +44,13 @@ export interface AppOptions {
   /** Replaces network detection, used by the tests. */
   addresses?: LanAddress[]
   openConsole?: boolean
+  /** Shows an icon in the Windows notification area. */
+  tray?: boolean
   onQuit?: () => void
   readFirewall?: typeof readFirewall
   openFirewall?: typeof openFirewall
+  /** Shorter waits for the tests. */
+  times?: IntegrityTimes & { watchMs?: number }
 }
 
 type Handler = (c: { req: IncomingMessage; res: ServerResponse; params: string[]; query: URLSearchParams }) => unknown
@@ -51,14 +64,6 @@ const TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.woff2': 'font/woff2',
   '.webmanifest': 'application/manifest+json',
-}
-
-const SECURITY = {
-  'Content-Security-Policy':
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
-  'Cross-Origin-Resource-Policy': 'same-origin',
 }
 
 async function readJson(req: IncomingMessage, limit = 1 << 20) {
@@ -93,25 +98,39 @@ export async function createApp(options: AppOptions) {
   const certificates = new Certificates(options.dataDir)
   await certificates.load(pcName)
 
-  let settings: Settings = store.settings({ root: defaultRoot(), template: 'year-month', limitMBps: 0, stripGps: false })
+  let settings: Settings = store.settings({ root: defaultRoot(), template: 'year-month', limitMBps: 0, stripGps: false, mirrorRoot: null, integrityDays: 30 })
   let addresses: LanAddress[] = []
   let inSubnet = subnetCheck([])
   const guard = new SleepGuard()
 
   const consoles = new Set<ServerResponse>()
   let pushTimer: NodeJS.Timeout | null = null
+  let closed = false
+  let listening = false
   const changed = () => {
     pushTimer ??= setTimeout(async () => {
       pushTimer = null
-      guard.set(syncs.transferring)
+      guard.set(syncs.transferring || mediaRestores.copying)
+      tray?.status(syncs.headline ?? mediaRestores.headline ?? (drives.ready(settings.root) ? 'LocalSync is ready' : 'The backup drive is not connected'))
       if (!consoles.size) return
-      const data = `data: ${JSON.stringify(await consoleState())}\n\n`
+      const disk = await diskSpace()
+      if (closed) return
+      const data = `data: ${JSON.stringify(consoleState(disk))}\n\n`
       for (const c of consoles) c.write(data)
     }, 200)
   }
 
-  const syncs = new SyncManager(store, identity, () => settings, changed)
+  const drives = new Drives(store, () => [settings.root, settings.mirrorRoot], (_root, ready) => {
+    changed()
+    // Continues with what was waiting for this drive.
+    if (ready && listening) mirror.start()
+  }, options.times?.watchMs)
+  const syncs = new SyncManager(store, drives, identity, () => settings, changed, () => mirror.start())
   const restores = new Restores(store, changed)
+  const integrity = new Integrity(store, drives, () => settings, () => syncs.transferring || mediaRestores.copying, changed, options.times)
+  const mirror = new Mirror(store, drives, () => settings, () => syncs.transferring || mediaRestores.copying || integrity.answering, changed)
+  const mediaRestores = new MediaRestores(store, drives, (bytes) => syncs.throttle(bytes), changed)
+  const gallery = new Gallery(store, options.dataDir)
   const devices = new Devices(store, identity, certificates.fingerprint, changed)
 
   // Tests use made-up addresses, so they only look at the firewall when they bring their own.
@@ -129,22 +148,44 @@ export async function createApp(options: AppOptions) {
       changed()
     })())
 
-  const callForAttention = () => {
-    if (options.openConsole && !consoles.size) openUrl(`http://localhost:${options.consolePort}/`)
+  const openConsole = () => openUrl(`http://localhost:${options.consolePort}/`)
+  /** Opens the console, or points to it when it is already open somewhere behind other windows. */
+  const callForAttention = (title: string, body: string) => {
+    if (options.openConsole && !consoles.size) openConsole()
+    else tray?.notify(title, body)
   }
+  const tray = options.tray
+    ? new Tray((command) => {
+        if (command === 'open') openConsole()
+        else if (command === 'folder') openFolder(settings.root)
+        else options.onQuit?.()
+      }, changed)
+    : null
 
-  async function diskSpace() {
-    let path = resolve(settings.root)
-    while (!existsSync(path) && resolve(path, '..') !== path) path = resolve(path, '..')
-    try {
-      const s = await statfs(path)
-      return { free: s.bavail * s.bsize, total: s.blocks * s.bsize }
-    } catch {
-      return { free: 0, total: 0 }
+  async function readSpace() {
+    // The space of the drive that has the mount point would only be misleading.
+    if (!drives.ready(settings.root)) return { free: 0, total: 0 }
+    for (let path = resolve(settings.root); ; path = resolve(path, '..')) {
+      try {
+        const s = await statfs(path)
+        return { free: s.bavail * s.bsize, total: s.blocks * s.bsize }
+      } catch {
+        if (resolve(path, '..') === path) return { free: 0, total: 0 }
+      }
     }
   }
+  let space = { free: 0, total: 0 }
+  let spaceCheck: Promise<typeof space> | null = null
+  /** Asks one question at a time, and answers with the last known value when the drive hangs. */
+  async function diskSpace() {
+    spaceCheck ??= readSpace().then((now) => {
+      spaceCheck = null
+      return (space = now)
+    })
+    return Promise.race([spaceCheck, sleep(1000, null, { ref: false }).then(() => space)])
+  }
 
-  async function consoleState(): Promise<ConsoleState> {
+  function consoleState(disk: ConsoleState['disk']): ConsoleState {
     return {
       firewall: firewall?.state ?? null,
       pcName,
@@ -153,29 +194,23 @@ export async function createApp(options: AppOptions) {
       port: options.lanPort,
       caFingerprint: certificates.fingerprint,
       settings,
-      disk: await diskSpace(),
+      disk,
       devices: store.devices().map((d) => ({ ...d, autoAccept: !!d.autoAccept, online: devices.isOnline(d.id) })),
       pairing: devices.pendingPairings(),
       syncs: syncs.views(),
       restores: restores.views(),
+      mediaRestores: mediaRestores.views(),
+      drive: { ready: drives.ready(settings.root), root: settings.root },
+      integrity: integrity.view(),
+      mirror: mirror.view(),
+      tray: !!tray?.ready,
       sessions: store.sessions(100),
       library: store.library(),
     }
   }
 
   async function updateSettings(body: Partial<Settings>) {
-    const next = { ...settings }
-    if (body.root !== undefined) {
-      if (typeof body.root !== 'string' || !isAbsolute(body.root)) throw new HttpError(400, 'bad_root', 'Enter a full folder path.')
-      const root = resolve(body.root)
-      try {
-        await mkdir(root, { recursive: true })
-        await access(root, constants.W_OK)
-      } catch {
-        throw new HttpError(400, 'bad_root', 'LocalSync cannot write to this folder. Choose another one.')
-      }
-      next.root = root
-    }
+    const next: Partial<Settings> = {}
     if (body.template !== undefined) {
       if (!(['flat', 'year-month', 'album'] as FolderTemplate[]).includes(body.template)) throw new HttpError(400, 'bad_template', 'Unknown folder layout.')
       next.template = body.template
@@ -187,9 +222,57 @@ export async function createApp(options: AppOptions) {
       next.limitMBps = body.limitMBps
     }
     if (body.stripGps !== undefined) next.stripGps = body.stripGps === true
-    store.saveSettings(next)
-    settings = next
+    if (body.integrityDays !== undefined) {
+      if (![0, 7, 30, 90].includes(body.integrityDays)) throw new HttpError(400, 'bad_days', 'Choose how often to check from the list.')
+      next.integrityDays = body.integrityDays
+    }
+    if (body.mirrorRoot !== undefined && body.mirrorRoot !== null && (typeof body.mirrorRoot !== 'string' || !isAbsolute(body.mirrorRoot))) {
+      throw new HttpError(400, 'bad_mirror', 'Enter a full folder path for the second copy.')
+    }
+    const { root: before, mirrorRoot: mirrorBefore } = settings
+    const mirrorRoot = body.mirrorRoot === undefined ? mirrorBefore : body.mirrorRoot && resolve(body.mirrorRoot)
+
+    if (body.root !== undefined) {
+      if (typeof body.root !== 'string' || !isAbsolute(body.root)) throw new HttpError(400, 'bad_root', 'Enter a full folder path.')
+      const root = resolve(body.root)
+      // Saving the same folder again must not create it on another drive while its own is not connected.
+      if (root !== before) {
+        if (mirrorRoot && (await drives.overlaps(root, [mirrorRoot]))) {
+          throw new HttpError(400, 'bad_root', 'Choose a folder outside the one for the second copy, and not one that contains it.')
+        }
+        await useFolder(root, mirrorRoot, 'bad_root')
+        next.root = root
+      }
+    }
+    if (mirrorRoot !== mirrorBefore) {
+      if (mirrorRoot) {
+        const root = next.root ?? before
+        // Files in an older backup folder would count as their own second copy.
+        if (await drives.overlaps(mirrorRoot, [root, ...store.roots()])) {
+          throw new HttpError(400, 'bad_mirror', 'The second copy needs its own folder. Choose one that is outside your backup folders and does not contain them.')
+        }
+        await useFolder(mirrorRoot, root, 'bad_mirror')
+      }
+      next.mirrorRoot = mirrorRoot
+    }
+    settings = { ...settings, ...next }
+    store.saveSettings(settings)
+    // What happens to the copies in the old folder is explained there.
+    if (next.root) await drives.moved(before, next.root)
+    if (next.mirrorRoot !== undefined) mirror.reset()
+    else if (next.root) mirror.start()
     changed()
+  }
+
+  /** Creates and marks a folder. One that LocalSync knows but cannot find is left alone. The console then offers what to do. */
+  async function useFolder(folder: string, other: string | null, code: string) {
+    if (await drives.missing(folder)) return
+    try {
+      await drives.register(folder, other)
+    } catch (error) {
+      if (error instanceof HttpError && error.code === 'same_folder') throw new HttpError(400, code, error.message)
+      throw new HttpError(400, code, 'LocalSync cannot write to this folder. Choose another one.')
+    }
   }
 
   function storedPath(id: string) {
@@ -233,22 +316,34 @@ export async function createApp(options: AppOptions) {
     ['POST', /^\/v1\/pair\/start$/, async ({ req }) => devices.startPairing(await readJson(req), req.socket.remoteAddress ?? '')],
     ['POST', /^\/v1\/pair\/reveal$/, async ({ req }) => {
       const result = devices.revealPairing(await readJson(req))
-      callForAttention()
+      callForAttention('A phone wants to pair', 'Compare the code on both screens.')
       return result
     }],
     ['GET', /^\/v1\/pair\/(\w+)$/, ({ params }) => devices.pairingStatus(params[0])],
     ['POST', /^\/v1\/auth\/challenge$/, async ({ req }) => devices.challenge(await readJson(req))],
     ['POST', /^\/v1\/auth\/verify$/, async ({ req }) => devices.signIn(await readJson(req))],
     ['GET', /^\/v1\/status$/, async ({ req }) => {
-      devices.authorize(req.headers.authorization)
-      return { pcName, platform: process.platform, freeBytes: (await diskSpace()).free }
+      const device = devices.authorize(req.headers.authorization)
+      return {
+        pcName, platform: process.platform, freeBytes: (await diskSpace()).free,
+        autoAccept: !!device.auto_accept, driveReady: drives.ready(settings.root), features: FEATURES,
+      }
     }],
     ['POST', /^\/v1\/ledger\/check$/, async ({ req }) => {
       const device = devices.authorize(req.headers.authorization)
-      const { ids } = await readJson(req, 32 << 20)
+      const { ids, partial } = await readJson(req, 32 << 20)
       if (!Array.isArray(ids)) throw new HttpError(400, 'bad_request', 'Expected a list of files.')
-      return { verified: ids.filter((id) => typeof id === 'string' && store.findVerified(device.id, id)) }
+      const { verified, unavailable, pending } = await integrity.check(device.id, ids.filter((id) => typeof id === 'string'))
+      // Older apps forget every file that is not verified, so they get no answer at all.
+      if (partial !== true && unavailable.length) throw driveMissing()
+      // The PC cannot tell for the pending ones yet either.
+      return { verified, unavailable: [...unavailable, ...pending] }
     }],
+    ['POST', /^\/v1\/ledger\/verify$/, async ({ req }) => {
+      const device = devices.authorize(req.headers.authorization)
+      return integrity.startJob(device.id, (await readJson(req, 32 << 20)).ids)
+    }],
+    ['GET', /^\/v1\/ledger\/verify\/(\w+)$/, ({ req, params }) => integrity.pollJob(devices.authorize(req.headers.authorization).id, params[0])],
     ['POST', /^\/v1\/sync\/request$/, async ({ req }) => {
       const device = devices.authorize(req.headers.authorization)
       const result = await syncs.request(device, await readJson(req, 96 << 20))
@@ -257,16 +352,33 @@ export async function createApp(options: AppOptions) {
         await syncs.accept(result.requestId)
       } catch {
         // Also when space is short: the console then explains what to do.
-        callForAttention()
+        callForAttention(`${device.name} wants to back up`, 'Accept or decline it in LocalSync.')
       }
       return result
     }],
     ['POST', /^\/v1\/contacts\/restore$/, async ({ req }) => {
-      const result = await restores.request(devices.authorize(req.headers.authorization))
-      callForAttention()
+      const device = devices.authorize(req.headers.authorization)
+      const result = await restores.request(device)
+      callForAttention(`${device.name} wants to restore contacts`, 'Choose a backup in LocalSync.')
       return result
     }],
     ['GET', /^\/v1\/contacts\/restore\/(\w+)$/, ({ req, params }) => restores.poll(devices.authorize(req.headers.authorization).id, params[0])],
+    ['POST', /^\/v1\/media\/restore$/, async ({ req }) => {
+      const device = devices.authorize(req.headers.authorization)
+      const result = await mediaRestores.request(device)
+      callForAttention(`${device.name} wants to restore files`, 'Choose what to send in LocalSync.')
+      return result
+    }],
+    ['GET', /^\/v1\/media\/restore\/(\w+)$/, ({ req, params, query }) =>
+      mediaRestores.poll(devices.authorize(req.headers.authorization).id, params[0], query.get('brief') === '1')],
+    ['GET', /^\/v1\/media\/restore\/(\w+)\/files\/(\d+)$/, ({ req, res, params }) =>
+      mediaRestores.send(devices.authorize(req.headers.authorization).id, params[0], Number(params[1]), req, res)],
+    ['POST', /^\/v1\/media\/restore\/(\w+)\/report$/, async ({ req, params }) =>
+      mediaRestores.report(devices.authorize(req.headers.authorization).id, params[0], await readJson(req))],
+    ['POST', /^\/v1\/media\/restore\/(\w+)\/finish$/, async ({ req, params }) => {
+      const device = devices.authorize(req.headers.authorization)
+      mediaRestores.end(device.id, params[0], (await readJson(req)).cancelled === true)
+    }],
     ['GET', /^\/v1\/sync\/request\/(\w+)$/, ({ req, params }) => syncs.poll(devices.authorize(req.headers.authorization).id, params[0])],
     ['POST', /^\/v1\/sync\/cancel$/, async ({ req }) => {
       const device = devices.authorize(req.headers.authorization)
@@ -283,7 +395,7 @@ export async function createApp(options: AppOptions) {
   const consoleRoutes: Route[] = [
     ['GET', /^\/admin\/events$/, async ({ req, res }) => {
       res.writeHead(200, { ...SECURITY, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
-      res.write(`data: ${JSON.stringify(await consoleState())}\n\n`)
+      res.write(`data: ${JSON.stringify(consoleState(await diskSpace()))}\n\n`)
       consoles.add(res)
       if (Date.now() - firewallAt > 10_000) void refreshFirewall()
       req.on('close', () => consoles.delete(res))
@@ -293,8 +405,16 @@ export async function createApp(options: AppOptions) {
     ['POST', /^\/admin\/syncs\/(\w+)\/decline$/, ({ params }) => syncs.decline(params[0])],
     ['POST', /^\/admin\/syncs\/(\w+)\/cancel$/, ({ params }) => syncs.cancel(params[0])],
     ['GET', /^\/admin\/syncs\/(\w+)\/items$/, ({ params }) => syncs.items(params[0])],
-    ['POST', /^\/admin\/restores\/(\w+)\/approve$/, async ({ req, params }) => restores.resolve(params[0], String((await readJson(req)).backup))],
+    ['POST', /^\/admin\/restores\/(\w+)\/approve$/, async ({ req, params }) => {
+      const { backup, contacts } = await readJson(req)
+      restores.resolve(params[0], backup, contacts)
+    }],
     ['POST', /^\/admin\/restores\/(\w+)\/decline$/, ({ params }) => restores.resolve(params[0], null)],
+    ['GET', /^\/admin\/restores\/(\w+)\/contacts$/, ({ params, query }) => restores.contacts(params[0], query.get('backup'))],
+    ['GET', /^\/admin\/media-restores\/(\w+)\/count$/, ({ params, query }) => mediaRestores.count(params[0], query)],
+    ['POST', /^\/admin\/media-restores\/(\w+)\/approve$/, async ({ req, params }) => mediaRestores.approve(params[0], await readJson(req, 8 << 20))],
+    ['POST', /^\/admin\/media-restores\/(\w+)\/decline$/, ({ params }) => mediaRestores.decline(params[0])],
+    ['POST', /^\/admin\/media-restores\/(\w+)\/cancel$/, ({ params }) => mediaRestores.cancel(params[0])],
     ['PUT', /^\/admin\/devices\/(\w+)$/, async ({ req, params }) => {
       store.setAutoAccept(params[0], (await readJson(req)).autoAccept === true)
       changed()
@@ -303,7 +423,26 @@ export async function createApp(options: AppOptions) {
       devices.revoke(params[0])
       syncs.dropDevice(params[0])
       restores.dropDevice(params[0])
+      mediaRestores.dropDevice(params[0])
+      integrity.dropDevice(params[0])
     }],
+    ['POST', /^\/admin\/drive\/adopt$/, async () => {
+      await drives.adopt(settings.root, settings.mirrorRoot)
+      changed()
+    }],
+    ['POST', /^\/admin\/mirror\/adopt$/, async () => {
+      if (!settings.mirrorRoot) throw new HttpError(409, 'no_mirror', 'Choose a folder for the second copy first.')
+      await drives.adopt(settings.mirrorRoot, settings.root)
+      mirror.reset()
+      changed()
+    }],
+    ['POST', /^\/admin\/mirror\/start$/, async () => {
+      if (!settings.mirrorRoot) throw new HttpError(409, 'no_mirror', 'Choose a folder for the second copy first.')
+      if (!(await drives.check(settings.mirrorRoot))) throw new HttpError(409, 'drive_missing', 'The drive with the second copy is not connected.')
+      mirror.start()
+    }],
+    ['POST', /^\/admin\/integrity\/start$/, () => integrity.start()],
+    ['POST', /^\/admin\/integrity\/stop$/, () => integrity.cancel()],
     ['PUT', /^\/admin\/settings$/, async ({ req }) => updateSettings(await readJson(req))],
     ['GET', /^\/admin\/folders$/, async ({ query }) => {
       try {
@@ -314,13 +453,19 @@ export async function createApp(options: AppOptions) {
     }],
     ['GET', /^\/admin\/files$/, ({ query }) =>
       store.files(query.get('q') ?? '', query.get('category') ?? '', query.get('status') ?? '', 50, Math.max(0, Number(query.get('offset')) || 0))],
-    ['POST', /^\/admin\/files\/(\d+)\/verify$/, async ({ params }) => {
+    ['POST', /^\/admin\/files\/(\d+)\/verify$/, ({ params }) => integrity.checkOne(storedPath(params[0]).row)],
+    ['GET', /^\/admin\/gallery$/, ({ query }) => gallery.page(query)],
+    ['GET', /^\/admin\/gallery\/filters$/, ({ query }) => gallery.filters(query)],
+    ['GET', /^\/admin\/files\/(\d+)\/content$/, ({ req, res, params, query }) => {
       const { row, path } = storedPath(params[0])
-      const status = !existsSync(path) ? 'deleted_on_pc' : (await hashFile(path)) === row.stored_hash ? 'verified' : 'failed'
-      store.setFileStatus(row.id, status)
-      changed()
-      return { status }
+      if (!drives.ready(row.root)) throw new HttpError(409, 'drive_missing', 'The drive with this file is not connected.')
+      return gallery.content(req, res, path, query.get('download') === '1')
     }],
+    ['GET', /^\/admin\/files\/(\d+)\/thumb$/, ({ res, params }) => {
+      const { row, path } = storedPath(params[0])
+      return gallery.thumb(res, row.stored_hash, path)
+    }],
+    ['PUT', /^\/admin\/files\/(\d+)\/thumb$/, ({ req, params }) => gallery.saveThumb(req, storedPath(params[0]).row.stored_hash)],
     ['POST', /^\/admin\/files\/(\d+)\/reveal$/, ({ params }) => {
       const { path } = storedPath(params[0])
       if (!existsSync(path)) throw new HttpError(404, 'no_file', 'This file is no longer in its folder.')
@@ -476,12 +621,44 @@ export async function createApp(options: AppOptions) {
     changed()
   }
 
-  await bindLan()
-  await new Promise<void>((done, fail) => {
-    consoleServer.once('error', fail)
-    consoleServer.listen(options.consolePort, '127.0.0.1', done)
-  })
-  const networkTimer = setInterval(() => {
+  let networkTimer: NodeJS.Timeout | undefined
+  const shutDown = async () => {
+    closed = true
+    clearInterval(networkTimer)
+    const ending = Promise.all([mirror.stop(), integrity.stop(), syncs.stop()])
+    mediaRestores.stop()
+    tray?.close()
+    guard.set(false)
+    if (pushTimer) clearTimeout(pushTimer)
+    for (const c of consoles) c.end()
+    for (const s of sockets) s.destroy()
+    for (const s of listeners.values()) s.close()
+    consoleServer.closeAllConnections()
+    await new Promise((done) => consoleServer.close(done))
+    // A drive that hangs must not keep the program open. Whatever still runs then no longer touches the list.
+    await Promise.race([ending, sleep(3000, undefined, { ref: false })])
+    drives.stop()
+    if (pushTimer) clearTimeout(pushTimer)
+    store.close()
+  }
+  let closing: Promise<void> | null = null
+  const close = () => (closing ??= shutDown())
+
+  try {
+    await drives.start([settings.root, settings.mirrorRoot])
+    await bindLan()
+    await new Promise<void>((done, fail) => {
+      consoleServer.once('error', fail)
+      consoleServer.listen(options.consolePort, '127.0.0.1', done)
+    })
+  } catch (error) {
+    // Most likely LocalSync is running already. This one must not work on the same files.
+    await close()
+    throw error
+  }
+  listening = true
+  mirror.start()
+  networkTimer = setInterval(() => {
     bindLan().catch((e) => console.error('Could not follow the network change:', e.message))
     // Reading the firewall starts a helper process, so only do it while someone is waiting for a fix.
     if (consoles.size && firewall && !firewall.state.open && Date.now() - firewallAt > 25_000) void refreshFirewall()
@@ -490,18 +667,6 @@ export async function createApp(options: AppOptions) {
 
   return {
     addresses: () => addresses.map((a) => a.address),
-    async close() {
-      clearInterval(networkTimer)
-      syncs.stop()
-      guard.set(false)
-      if (pushTimer) clearTimeout(pushTimer)
-      for (const c of consoles) c.end()
-      for (const s of sockets) s.destroy()
-      for (const s of listeners.values()) s.close()
-      consoleServer.closeAllConnections()
-      await new Promise((done) => consoleServer.close(done))
-      if (pushTimer) clearTimeout(pushTimer)
-      store.close()
-    },
+    close,
   }
 }

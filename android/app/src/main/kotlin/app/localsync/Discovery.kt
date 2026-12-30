@@ -89,6 +89,37 @@ object Discovery {
         return found
     }
 
+    private fun reachAt(hosts: List<String>, trust: Trust, store: Store): Pair<Api, Pc>? {
+        for (host in hosts) {
+            if (host == trust.host) continue
+            try {
+                val api = Api(host, trust, 1500)
+                val status = api.status()
+                store.trust = trust.copy(host = host)
+                return api to status
+            } catch (_: Exception) {
+                // Another PC.
+            }
+        }
+        return null
+    }
+
+    /**
+     * Prefers a USB cable, then the last address. If the PC moved, its pinned key identifies it anywhere on the network.
+     */
+    fun reach(context: Context, trust: Trust): Pair<Api, Pc> {
+        val store = Store.of(context)
+        if (!isCable(trust.host)) reachAt(cableHosts(), trust, store)?.let { return it }
+        try {
+            val api = Api(trust.host, trust)
+            return api to api.status()
+        } catch (e: ApiError) {
+            throw e
+        } catch (e: Exception) {
+            return reachAt(openHosts(context), trust, store) ?: throw e
+        }
+    }
+
     /** Address and name of every receiver that answers. */
     fun find(context: Context): List<Pair<String, String>> = openHosts(context).mapNotNull { host ->
         try {

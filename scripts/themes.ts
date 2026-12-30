@@ -23,7 +23,7 @@ const BASE: Record<string, [string, string]> = {
   gold: ['#ffc14d', '#ffc14d'],
 }
 /** The same in every theme, because these colours carry a meaning. */
-const FIXED = { good: ['#0b6655', '#6fe0c0'], warn: ['#8a5300', '#ffc977'], bad: ['#b3203f', '#ff9bad'], photo: ['#c27800', '#ffc14d'], video: ['#d8456b', '#ff7d9b'], contact: ['#2f74e0', '#7db2ff'] }
+const FIXED = { good: ['#0b6655', '#6fe0c0'], warn: ['#8a5300', '#ffc977'], bad: ['#b3203f', '#ff9bad'], photo: ['#c27800', '#ffc14d'], video: ['#d8456b', '#ff7d9b'], audio: ['#8a55d6', '#c6a4ff'], document: ['#4c8712', '#a9d95f'], contact: ['#2f74e0', '#7db2ff'] }
 const WEB_ONLY = ['primary-press', 'shell-raised']
 const ACCENTS = ['primary', 'primary-press', 'shell', 'shell-raised', 'mint']
 
@@ -77,7 +77,7 @@ const contrast = (a: string, b: string) => {
 }
 const RULES: [front: string, back: string, minimum: number][] = [
   ...['ground', 'surface', 'sunken'].flatMap((b): [string, string, number][] => [['ink', b, 7], ['ink-soft', b, 4.5], ['primary', b, 4.5]]),
-  ...['ground', 'surface'].flatMap((b): [string, string, number][] => [['good', b, 4.5], ['warn', b, 4.5], ['bad', b, 4.5], ['photo', b, 3], ['video', b, 3], ['contact', b, 3], ['control', b, 3]]),
+  ...['ground', 'surface'].flatMap((b): [string, string, number][] => [['good', b, 4.5], ['warn', b, 4.5], ['bad', b, 4.5], ['photo', b, 3], ['video', b, 3], ['audio', b, 3], ['document', b, 3], ['contact', b, 3], ['control', b, 3]]),
   ['on-primary', 'primary', 4.5], ['on-primary', 'primary-press', 4.5],
   ...['shell', 'shell-raised', 'shell-off'].map((b): [string, string, number] => ['on-shell', b, 4.5]),
   ['on-shell-soft', 'shell', 4.5], ['on-shell-soft', 'shell-off', 4.5], ['mint', 'shell', 3], ['gold', 'shell', 3],
